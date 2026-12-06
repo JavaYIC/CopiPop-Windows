@@ -1,0 +1,10 @@
+/build/
+/dist/
+/CopiPopData/
+/ClipNestData/
+*.sqlite3
+*.sqlite3-*
+*.clipnest
+*.copipop
+*.user
+/.vs/

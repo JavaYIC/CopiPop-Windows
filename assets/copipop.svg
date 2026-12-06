@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <title>CopiPop</title>
+  <desc>An ice-blue bubble P with an apricot dot on a navy rounded square.</desc>
+  <rect x="8" y="8" width="240" height="240" rx="54" fill="#16365B"/>
+  <path fill="#D5F4FF" fill-rule="evenodd" d="
+    M44.3 92.5
+    C44.3 70.4 59.2 55.1 80.5 54.4
+    C95.5 54 106.7 53.2 117.9 53.2
+    C157.2 53.2 188.9 78.3 189.3 116
+    C189.3 157.2 156.8 178.5 118.7 178.5
+    H105.2 L105.9 195.3
+    C107.1 212.1 97.3 224.4 81.6 224.4
+    H69.7 C54.4 224.4 44.3 214.7 44.3 195.7
+    C45.4 164.3 43.9 123.1 44.3 92.5 Z
+    M146.2 113.3
+    A25.6 25.6 0 1 1 95 113.3
+    A25.6 25.6 0 1 1 146.2 113.3 Z"/>
+  <circle cx="195.4" cy="53.4" r="25.3" fill="#FFAE65"/>
+</svg>

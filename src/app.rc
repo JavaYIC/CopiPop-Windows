@@ -1,0 +1,30 @@
+#include <windows.h>
+#include "version.h"
+
+101 ICON "../assets/copipop.ico"
+1 RT_MANIFEST "copipop.manifest"
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION COPIPOP_VERSION_NUMBER
+PRODUCTVERSION COPIPOP_VERSION_NUMBER
+FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404b0"
+        BEGIN
+            VALUE "FileDescription", "CopiPop Clipboard Manager"
+            VALUE "FileVersion", COPIPOP_VERSION_TEXT
+            VALUE "InternalName", "CopiPop"
+            VALUE "OriginalFilename", "CopiPop.exe"
+            VALUE "ProductName", "CopiPop"
+            VALUE "ProductVersion", COPIPOP_VERSION_TEXT
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0804, 1200
+    END
+END
