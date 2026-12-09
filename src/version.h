@@ -2,7 +2,7 @@
 
 #define COPIPOP_VERSION_MAJOR 1
 #define COPIPOP_VERSION_MINOR 0
-#define COPIPOP_VERSION_PATCH 0
+#define COPIPOP_VERSION_PATCH 1
 
 #define COPIPOP_STRING_LITERAL(value) #value
 #define COPIPOP_STRING(value) COPIPOP_STRING_LITERAL(value)
@@ -13,10 +13,14 @@
 #define COPIPOP_WIDE_LITERAL(value) L ## value
 #define COPIPOP_WIDE(value) COPIPOP_WIDE_LITERAL(value)
 namespace clipnest {
-inline constexpr wchar_t versionLabel[] =
-    COPIPOP_WIDE(COPIPOP_STRING(COPIPOP_VERSION_MAJOR)) L"." COPIPOP_WIDE(COPIPOP_STRING(COPIPOP_VERSION_MINOR));
 inline constexpr wchar_t versionText[] =
     COPIPOP_WIDE(COPIPOP_STRING(COPIPOP_VERSION_MAJOR)) L"." COPIPOP_WIDE(COPIPOP_STRING(COPIPOP_VERSION_MINOR))
     L"." COPIPOP_WIDE(COPIPOP_STRING(COPIPOP_VERSION_PATCH));
+#if COPIPOP_VERSION_PATCH == 0
+inline constexpr wchar_t versionLabel[] =
+    COPIPOP_WIDE(COPIPOP_STRING(COPIPOP_VERSION_MAJOR)) L"." COPIPOP_WIDE(COPIPOP_STRING(COPIPOP_VERSION_MINOR));
+#else
+inline constexpr auto& versionLabel = versionText;
+#endif
 }
 #endif
