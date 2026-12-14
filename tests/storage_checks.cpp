@@ -1,0 +1,311 @@
+#include "test_support.h"
+#include "../src/clipboard.h"
+#include "../src/favorites.h"
+#include "../src/store.h"
+#include <algorithm>
+#include <cstring>
+#include <shellapi.h>
+#include <shlobj.h>
+
+namespace qa {
+using namespace clipnest;
+
+static Clip note(std::wstring title, std::wstring text, bool pinned = true) {
+    Clip clip;
+    clip.title = std::move(title);
+    clip.kind = Kind::Markdown;
+    clip.text = std::move(text);
+    clip.pinned = pinned;
+    return clip;
+}
+
+static Clip lookup(const Store& db, uint64_t id) {
+    for (const auto& c : db.items()) if (c.id == id) return c;
+    throw std::runtime_error("missing test clip");
+}
+
+static void rollback(const fs::path& root) {
+    CHECK(fs::create_directory(root));
+    auto clip = note(L"草稿", L"draft");
+    const auto file = root / L"one.md", other = root / L"two.md";
+    writeFile(file, "initial");
+    {
+        NoteChanges pending(root);
+        CHECK(pending.update(file, L"initial", L"replacement"));
+        CHECK(pending.rename(file, other));
+        CHECK(!fs::exists(file));
+    }
+    CHECK(!fs::exists(other) && readFile(file) == "initial");
+    {
+        NoteChanges pending(root);
+        CHECK(pending.update(file, L"initial", L"new"));
+        CHECK(pending.create(other, clip, makeTextPayload(clip.text)));
+        writeFile(file, "saved outside");
+        writeFile(other, "external replacement");
+    }
+    CHECK(readFile(file) == "saved outside" && readFile(other) == "external replacement");
+    bool kept = false;
+    for (const auto& entry : fs::directory_iterator(root))
+        if (entry.path().extension() == L".tmp" && readFile(entry.path()) == "initial") kept = true;
+    CHECK(kept);
+}
+
+static void newestSource(const fs::path& root) {
+    Store store(root);
+    CHECK(store.open());
+    auto clip = note(L"模板", L"{{date}}", false);
+    clip.source = manualSource;
+    CHECK(store.add(clip, makeTextPayload(clip.text)));
+    auto browser = note(L"网页", clip.text, false);
+    browser.source = L"msedge.exe";
+    uint64_t saved = 0;
+    CHECK(store.capture(browser, makeTextPayload(browser.text), &saved));
+    CHECK(saved == 1 && store.find(1)->source == manualSource);
+    browser.text = L"网页正文 {{date}}";
+    CHECK(store.capture(browser, makeTextPayload(browser.text), &saved));
+    CHECK(saved == 2 && store.find(2)->source == L"msedge.exe" && store.find(1)->source == manualSource);
+}
+
+static void retention(const fs::path& root) {
+    Store store(root);
+    CHECK(store.open());
+    uint64_t saved = 0;
+    auto clip = note(L"模板", L"{{date}}", false);
+    clip.source = manualSource;
+    clip.copied = 2;
+    CHECK(store.add(clip, makeTextPayload(clip.text), &saved) && saved == 1);
+    clip.source = L"editor.exe";
+    CHECK(store.capture(clip, makeTextPayload(clip.text), &saved) && saved == 1);
+    CHECK(store.items().size() == 1 && store.items()[0].source == manualSource);
+    CHECK(store.saveShortcut(1, 1) && store.saveShortcut(2, 1));
+    CHECK(!store.saveShortcut(0, 1) && !store.saveShortcut(10, 1));
+    CHECK(!store.saveShortcut(1, 9999) && store.shortcut(1) == 1);
+    auto rich = note(L"格式", L"original");
+    rich.kind = Kind::RichText;
+    rich.copied = 1;
+    auto formats = makeTextPayload(rich.text);
+    formats.push_back({Format::Rtf, {'{','\\','r','t','f','1','}',0}});
+    CHECK(store.add(rich, formats));
+    clip = note(L"普通", L"history", false);
+    for (int i = 0; i != 300; ++i) {
+        clip.copied = 10 + i;
+        CHECK(store.add(clip, makeTextPayload(clip.text)));
+    }
+    CHECK(store.shortcut(1) == 1 && store.items().size() == 302);
+    CHECK(store.saveShortcut(1, 0) && store.shortcut(2) == 1 && store.items().size() == 302);
+    CHECK(store.saveShortcut(2, 0) && store.items().size() == 301);
+    Payload content;
+    CHECK(!store.load(1, content));
+    rich = lookup(store, 2);
+    rich.kind = Kind::Markdown;
+    rich.text = L"edited";
+    CHECK(store.replace(rich, makeTextPayload(rich.text), true));
+    CHECK(store.load(2, content) && plainText(content) == L"edited");
+    const auto old = std::find_if(store.items().begin(), store.items().end(),
+        [](const Clip& c) { return c.kind == Kind::RichText; });
+    CHECK(old != store.items().end() && !old->pinned && store.load(old->id, content));
+    CHECK(plainText(content) == L"original" && content.size() == 2 && content[1].bytes == formats[1].bytes);
+    clip.copied = 3;
+    CHECK(store.capture(clip, makeTextPayload(L"new"), &saved));
+    CHECK(saved != store.items().front().id && store.load(saved, content) && plainText(content) == L"new");
+    CHECK(!store.capture(clip, {}, &saved) && saved == 0);
+}
+
+static void deletion(const fs::path& root) {
+    Store store(root);
+    CHECK(store.open());
+    auto a = note(L"原稿", L"original"), b = note(L"复核", L"second");
+    CHECK(store.add(a, makeTextPayload(a.text)) && store.add(b, makeTextPayload(b.text)));
+    const auto first = store.favoriteFile(1), second = store.favoriteFile(2);
+    CHECK(store.saveShortcut(2, 1));
+    CHECK(!store.moveFavorites({1, 1}, L""));
+    CHECK(!store.eraseMany({}) && !store.eraseMany({1, 1}) && !store.eraseMany({1, 9}));
+    CHECK(store.items().size() == 2 && readFile(first) == "original" && store.shortcut(2) == 1);
+    const auto lock = CreateFileW(second.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    CHECK(lock != INVALID_HANDLE_VALUE);
+    CHECK(!store.eraseMany({1,2}));
+    CloseHandle(lock);
+    CHECK(store.items().size() == 2 && readFile(first) == "original" && readFile(second) == "second");
+    writeFile(second, "changed outside");
+    CHECK(!store.eraseMany({1,2}));
+    CHECK(store.items().size() == 2 && readFile(first) == "original" && readFile(second) == "changed outside");
+    CHECK(store.shortcut(2) == 1);
+    auto stale = lookup(store, 2);
+    stale.text = L"stale editor";
+    CHECK(!store.replace(stale, makeTextPayload(stale.text)) && readFile(second) == "changed outside");
+    bool changed = false;
+    CHECK(store.syncFavorites(changed) && changed && lookup(store, 2).text == L"changed outside");
+    CHECK(store.eraseMany({1,2}) && store.items().empty() && !store.shortcut(2));
+    CHECK(!fs::exists(first) && !fs::exists(second));
+}
+
+static void archives(const fs::path& root) {
+    const auto backup = root / L"notes.clipnest";
+    Store original(root / L"source"), imported(root / L"destination");
+    CHECK(original.open() && imported.open());
+    auto a = note(L"日记 🌿", L"明日 📚\n\n## 笔记\n- 任务一\n- 任务二");
+    a.group = L"项目\\资料";
+    a.keyword = L"abc";
+    a.tags = L"工作";
+    auto b = note(L"other", L"", true);
+    CHECK(original.add(a, makeTextPayload(a.text)));
+    CHECK(original.add(b, makeTextPayload(b.text)));
+    CHECK(!original.exportLibrary(root / L"source/clipnest.sqlite3"));
+    CHECK(!original.exportLibrary(root / L"source/clipnest.sqlite3-wal"));
+    const auto protectedNote = original.favoriteFile(1);
+    const auto beforeExport = readFile(protectedNote);
+    CHECK(!original.exportLibrary(protectedNote) && readFile(protectedNote) == beforeExport);
+    CHECK(!original.exportLibrary(protectedNote.wstring() + L". "));
+    CHECK(!original.exportLibrary(protectedNote.wstring() + L":backup"));
+    CHECK(!original.exportLibrary(original.favoritesFolder() / L"cover.PNG"));
+    CHECK(!original.exportLibrary(root / L"source/CLIPNEST.SQLITE3-SHM."));
+    CHECK(!original.exportLibrary(root / L"missing/nonexistent.clipnest"));
+    CHECK(readFile(protectedNote) == beforeExport);
+    CHECK(original.exportLibrary(backup));
+    const auto bytes = readFile(backup);
+    const auto bad = root / L"invalid.copipop";
+    const auto reject = [&](std::string corrupt) {
+        writeFile(bad, corrupt);
+        CHECK(!imported.importLibrary(bad));
+        CHECK(imported.items().empty());
+        CHECK(!fs::exists(imported.favoritesFolder()) || fs::is_empty(imported.favoritesFolder()));
+    };
+    reject({});
+    reject(bytes + "extra");
+    reject(bytes.substr(0, bytes.size() - 1));
+    auto malformed = bytes;
+    malformed.back() = 'X'; // Last payload lacks its UTF-16 terminator.
+    reject(malformed);
+    malformed = bytes;
+    CHECK(malformed.size() > 28);
+    malformed[26] = malformed[27] = 0; // NUL in the first title.
+    reject(malformed);
+    malformed = bytes;
+    malformed[8] = malformed[9] = static_cast<char>(0xff);
+    reject(malformed);
+    CHECK(imported.importLibrary(backup) && imported.items().size() == 2);
+    CHECK(imported.importLibrary(backup) && imported.items().size() == 2);
+    auto x = lookup(imported, 1);
+    CHECK(x.title == a.title && x.group == a.group && x.tags == a.tags && x.keyword == a.keyword);
+    Payload data;
+    CHECK(imported.load(1, data) && plainText(data) == a.text);
+    CHECK(imported.load(2, data) && plainText(data).empty());
+    CHECK(imported.exportLibrary(root / L"roundtrip.copipop"));
+    CHECK(readFile(root / L"roundtrip.copipop") == bytes);
+}
+
+static void externalEdits(const fs::path& root) {
+    Store db(root / L"db");
+    CHECK(db.open());
+    bool changed = false;
+    CHECK(db.syncFavorites(changed) && !changed);
+    const auto folder = db.favoritesFolder();
+    CHECK(!db.changeFavoritesFolder(folder / L"not-created") && !fs::exists(folder / L"not-created"));
+    auto a = note(L"first", L"one");
+    auto b = note(L"second", L"two");
+    CHECK(db.add(a, makeTextPayload(a.text)) && db.add(b, makeTextPayload(b.text)));
+    const auto first = db.favoriteFile(1), second = db.favoriteFile(2);
+    CHECK(db.syncFavorites(changed) && !changed);
+    const auto originalTime = fs::last_write_time(first);
+    writeFile(first, "ONE");
+    fs::last_write_time(first, originalTime);
+    CHECK(db.syncFavorites(changed, true) && changed && lookup(db, 1).text == L"ONE");
+    CHECK(db.syncFavorites(changed) && !changed);
+    CHECK(db.saveShortcut(4, 1));
+    fs::rename(first, folder / L"swap.tmp");
+    fs::rename(second, first);
+    fs::rename(folder / L"swap.tmp", second);
+    Payload content;
+    CHECK(db.load(1, content) && plainText(content) == L"ONE");
+    writeFile(second, "after moving");
+    CHECK(db.syncFavorites(changed) && changed);
+    CHECK(db.favoriteFile(1) == second && db.favoriteFile(2) == first && db.shortcut(4) == 1);
+    CHECK(lookup(db, 1).title == L"second" && lookup(db, 1).text == L"after moving");
+    CHECK(lookup(db, 2).title == L"first" && lookup(db, 2).text == L"two");
+    CHECK(db.syncFavorites(changed, true) && !changed);
+    CHECK(fs::remove(first));
+    fs::rename(second, first); // rename over the reserved name of a missing favorite
+    CHECK(!db.syncFavorites(changed) && !changed && db.pendingRemovals());
+    CHECK(db.load(2, content) && plainText(content) == L"two");
+    Sleep(1600);
+    CHECK(db.syncFavorites(changed) && changed && !db.pendingRemovals());
+    CHECK(!lookup(db, 2).pinned && lookup(db, 1).title == L"first" && db.favoriteFile(1) == first);
+    CHECK(db.items().size() == 2 && db.shortcut(4) == 1);
+    fs::rename(folder, root / L"offline");
+    CHECK(!db.syncFavorites(changed) && !fs::exists(folder) && lookup(db, 1).pinned);
+    fs::rename(root / L"offline", folder);
+    CHECK(db.syncFavorites(changed) && !changed);
+}
+
+static void attachments(const fs::path& root) {
+    Store db(root / L"db");
+    CHECK(db.open());
+    auto picture = note(L"截图", L"");
+    picture.kind = Kind::Image;
+    picture.group = L"收集";
+    BITMAPINFOHEADER header{};
+    header.biSize = sizeof header;
+    header.biWidth = 1; header.biHeight = 1; header.biBitCount = 32; header.biPlanes = 1;
+    std::vector<uint8_t> dib(sizeof header + 4, 0x7f);
+    std::memcpy(dib.data(), &header, sizeof header);
+    CHECK(db.add(picture, {{Format::Dib, dib}}));
+    auto ref = note(L"文件", L"C:\\example.txt");
+    ref.kind = Kind::Files;
+    DROPFILES drop{};
+    drop.pFiles = sizeof drop;
+    drop.fWide = TRUE;
+    std::vector<uint8_t> names(sizeof drop + (ref.text.size() + 2) * sizeof(wchar_t));
+    std::memcpy(names.data(), &drop, sizeof drop);
+    std::memcpy(names.data() + sizeof drop, ref.text.data(), ref.text.size() * sizeof(wchar_t));
+    CHECK(db.add(ref, {{Format::Files, names}}));
+    bool changed = false;
+    CHECK(db.syncFavorites(changed));
+    const auto before = db.favoritesFolder();
+    const auto png = before / L"assets/CopiPop-1.png";
+    const auto image = readFile(png);
+    CHECK(image.size() > 32 && image.substr(1,3) == "PNG");
+    CHECK(db.changeFavoritesFolder(root / L"new") && db.syncFavorites(changed));
+    CHECK(db.changeFavoritesFolder(before) && db.syncFavorites(changed) && db.items().size() == 2);
+    CHECK(db.favoriteFile(1).filename() == L"截图.md" && db.favoriteFile(2).filename() == L"文件.md");
+    CHECK(readFile(png) == image && readFile(db.favoriteFile(1)).find("../assets/") != std::string::npos);
+    auto moved = lookup(db, 1);
+    moved.group.clear();
+    CHECK(db.update(moved) && readFile(db.favoriteFile(1)).find("../assets/") == std::string::npos);
+    CHECK(db.eraseMany({1, 2}) && !fs::exists(png));
+    CHECK(fs::exists(root / L"new/assets/CopiPop-1.png"));
+}
+
+static void groupRelocation(const fs::path& root) {
+    Store db(root);
+    bool changed = false;
+    CHECK(db.open() && db.syncFavorites(changed));
+    CHECK(db.createGroup(L"A\\nested") && db.createGroup(L"B"));
+    const auto& folder = db.favoritesFolder();
+    const auto child = fs::path(L"nested") / (std::wstring(34, L'x') + L".md");
+    const auto notePath = folder / L"A" / child;
+    writeFile(notePath, "keep");
+    CHECK(db.syncFavorites(changed) && changed && db.items().size() == 1);
+    CHECK(!db.renameGroup(L"A", L"B") && !db.renameGroup(L"A", L"B\\other"));
+    const auto prefix = folder.native().size() + 1;
+    CHECK(prefix + child.native().size() + 3 < MAX_PATH);
+    const auto name = std::wstring(MAX_PATH - prefix - 24, L'r');
+    CHECK((folder / name).native().size() < MAX_PATH);
+    CHECK((folder / name / child).native().size() >= MAX_PATH);
+    CHECK(!db.renameGroup(L"A", name) && readFile(notePath) == "keep");
+    CHECK(db.renameGroup(L"A", L"renamed") && db.syncFavorites(changed) && changed);
+    CHECK(lookup(db, 1).group == L"renamed\\nested" && readFile(db.favoriteFile(1)) == "keep");
+    CHECK(db.moveGroup(L"renamed", L"B") && db.syncFavorites(changed) && changed);
+    CHECK(lookup(db, 1).group == L"B\\renamed\\nested" && readFile(db.favoriteFile(1)) == "keep");
+}
+
+void storageTests(const fs::path& root) {
+    newestSource(root / L"sources");
+    rollback(root / L"rollback");
+    retention(root / L"history");
+    deletion(root / L"batch");
+    archives(root / L"backup");
+    externalEdits(root / L"external");
+    attachments(root / L"assets");
+    groupRelocation(root / L"relocate");
+}
+}

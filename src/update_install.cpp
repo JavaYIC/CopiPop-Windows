@@ -1,4 +1,5 @@
 #include "update_install.h"
+#include "update_version.h"
 
 #include <windows.h>
 #include <objbase.h>
@@ -27,7 +28,7 @@ constexpr std::wstring_view stagePrefix = L".copipop-update-";
 constexpr wchar_t helperName[] = L"apply.exe";
 constexpr wchar_t candidateName[] = L"download.exe";
 constexpr wchar_t backupName[] = L"previous.exe";
-constexpr uint64_t maxUpdateSize = 16 * 1024 * 1024;
+using updates::maxUpdateBytes;
 
 class Handle {
 public:
@@ -101,19 +102,12 @@ std::optional<uint64_t> parseUnsigned(std::wstring_view text, uint64_t maximum) 
     }
     return value;
 }
-
 std::optional<Version> parseVersion(std::wstring_view text) {
-    Version result{};
-    for (size_t index = 0; index < 3; ++index) {
-        const auto separator = text.find(L'.');
-        const auto component = parseUnsigned(text.substr(0, separator), 65535);
-        if (!component) return std::nullopt;
-        result[index] = static_cast<unsigned>(*component);
-        if (separator == std::wstring_view::npos) return index > 0 ? std::optional<Version>(result) : std::nullopt;
-        text.remove_prefix(separator + 1);
-    }
-    return std::nullopt;
+    const auto release = updates::parseVersion(text);
+    if (!release) return std::nullopt;
+    return Version{(*release)[0], (*release)[1], (*release)[2], 0};
 }
+
 
 bool validDigest(std::wstring_view digest) {
     return digest.size() == 64 && std::all_of(digest.begin(), digest.end(), [](wchar_t character) {
@@ -170,7 +164,7 @@ std::optional<Version> copipopVersion(const fs::path& file) {
 
 bool newBuildIsValid(const fs::path& original, const fs::path& candidate, const UpdateRelease& release) {
     const auto expected = parseVersion(release.version);
-    if (!expected || !validDigest(release.sha256) || !release.size || release.size > maxUpdateSize)
+    if (!expected || !validDigest(release.sha256) || !release.size || release.size > maxUpdateBytes)
         return false;
     const auto installed = copipopVersion(original);
     return installed && *expected > *installed && plainPath(candidate) && verifyUpdateFile(candidate, release) &&
@@ -181,10 +175,10 @@ bool sameContents(const fs::path& left, const fs::path& right) {
     if (!plainPath(left) || !plainPath(right)) return false;
     std::error_code error;
     const auto size = fs::file_size(left, error);
-    if (error || !size || size > maxUpdateSize || fs::file_size(right, error) != size || error)
+    if (error || !size || size > maxUpdateBytes || fs::file_size(right, error) != size || error)
         return false;
     std::ifstream first(left, std::ios::binary), second(right, std::ios::binary);
-    std::array<char, 16384> a{}, b{};
+    std::vector<char> a(16384), b(16384);
     for (auto remaining = size; remaining > 0;) {
         const auto length = static_cast<std::streamsize>((std::min)(remaining, uintmax_t(a.size())));
         if (!first.read(a.data(), length) || !second.read(b.data(), length) ||
@@ -390,7 +384,7 @@ std::optional<int> handleUpdateCommand() {
     if (count != 7) return 1;
     const Handle original(parseHandle(argv[2]));
     const Handle ready(parseHandle(argv[3]));
-    const auto size = parseUnsigned(argv[6], maxUpdateSize);
+    const auto size = parseUnsigned(argv[6], maxUpdateBytes);
     if (!original.valid() || !ready.valid() || !size || *size == 0) return 1;
     return apply(original, ready, UpdateRelease{argv[4], {}, argv[5], *size});
 }

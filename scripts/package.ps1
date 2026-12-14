@@ -18,25 +18,55 @@ if ($version.ProductBuildPart -ne 0) {
 }
 $archive = Join-Path $root "dist/CopiPop-$label-windows-x64.zip"
 
+# Build and verify beside the target. A failed write must not truncate the
+# previous package or accidentally ship local user data.
+Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
-$stream = [IO.File]::Open($archive, [IO.FileMode]::Create)
+$files = @(
+    @{ Source = $exe; Name = 'CopiPop.exe' }
+    @{ Source = $readme; Name = 'README.md' }
+    @{ Source = $icon; Name = 'assets/copipop.svg' }
+)
+$temp = $archive + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
 try {
-    $zip = [IO.Compression.ZipArchive]::new($stream, [IO.Compression.ZipArchiveMode]::Create)
+    $zip = [IO.Compression.ZipFile]::Open($temp, [IO.Compression.ZipArchiveMode]::Create)
     try {
-        foreach ($entry in @(
-            @{ Source = $exe; Name = 'CopiPop.exe' }
-            @{ Source = $readme; Name = 'README.md' }
-            @{ Source = $icon; Name = 'assets/copipop.svg' }
-        )) {
+        foreach ($file in $files) {
             [IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
-                $zip, $entry.Source, $entry.Name, [IO.Compression.CompressionLevel]::Optimal
+                $zip, $file.Source, $file.Name, [IO.Compression.CompressionLevel]::Optimal
             ) | Out-Null
         }
     } finally {
         $zip.Dispose()
     }
+    $zip = [IO.Compression.ZipFile]::OpenRead($temp)
+    try {
+        if ($zip.Entries.Count -ne $files.Count) { throw 'Unexpected entry count.' }
+        foreach ($file in $files) {
+            $entry = $zip.GetEntry($file.Name)
+            if (!$entry -or $entry.Length -ne (Get-Item -LiteralPath $file.Source).Length) {
+                throw "Invalid ZIP entry $($file.Name)."
+            }
+            $stream = $entry.Open()
+            try {
+                $actual = (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash
+            } finally {
+                $stream.Dispose()
+            }
+            if ($actual -ne (Get-FileHash -LiteralPath $file.Source -Algorithm SHA256).Hash) {
+                throw "ZIP contents differ from $($file.Name)."
+            }
+        }
+    } finally {
+        $zip.Dispose()
+    }
+    if ([IO.File]::Exists($archive)) {
+        [IO.File]::Replace($temp, $archive, [NullString]::Value)
+    } else {
+        [IO.File]::Move($temp, $archive)
+    }
 } finally {
-    $stream.Dispose()
+    if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) }
 }
 
 Get-Item -LiteralPath $exe, $archive | Select-Object Name, Length

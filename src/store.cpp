@@ -1,9 +1,12 @@
 #include "store.h"
+#include "clipboard.h"
+#include "favorites.h"
 
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <objbase.h>
 #include <winsqlite/winsqlite3.h>
 
 #include <algorithm>
@@ -11,6 +14,8 @@
 #include <chrono>
 #include <cstring>
 #include <fstream>
+#include <map>
+#include <set>
 #include <utility>
 
 namespace clipnest {
@@ -94,7 +99,7 @@ private:
     bool active_;
 };
 
-bool validKind(int64_t kind) { return kind >= 0 && kind <= static_cast<int64_t>(Kind::Color); }
+bool validKind(int64_t kind) { return kind >= 0 && kind <= static_cast<int64_t>(Kind::Markdown); }
 
 void truncate(std::wstring& value, size_t limit) {
     if (value.size() <= limit) return;
@@ -106,7 +111,10 @@ bool normalize(Clip& clip) {
     truncate(clip.title, TitleLimit);
     truncate(clip.text, TextLimit);
     truncate(clip.source, SourceLimit);
-    truncate(clip.group, GroupLimit);
+    if (clip.pinned) {
+        std::replace(clip.group.begin(), clip.group.end(), L'/', L'\\');
+        if (!validGroup(clip.group)) return false;
+    } else truncate(clip.group, GroupLimit);
     truncate(clip.tags, TagsLimit);
     truncate(clip.keyword, KeywordLimit);
     if (clip.copied <= 0) {
@@ -157,10 +165,11 @@ std::vector<uint8_t> encodePayload(const Payload& payload) {
     size_t total = sizeof(uint8_t) + payload.size() * (sizeof(uint8_t) + sizeof(uint32_t));
     std::array<bool, FormatCount> used{};
     for (const auto& part : payload) {
-        if (!validPart(static_cast<size_t>(part.format), part.bytes.size(), used)) return {};
+        if (!validPart(static_cast<size_t>(part.format), part.bytes.size(), used) ||
+            !validClipboardPart(part.format, part.bytes.data(), part.bytes.size())) return {};
         total += part.bytes.size();
     }
-    if (total > MaxPayload) return {};
+    if (total > 32 * MiB + 1 + 5 * payload.size()) return {};
 
     std::vector<uint8_t> encoded;
     encoded.reserve(total);
@@ -176,7 +185,7 @@ std::vector<uint8_t> encodePayload(const Payload& payload) {
 bool decodePayload(const uint8_t* data, size_t size, Payload* output) {
     if (!data || size < 1 || size > MaxPayload) return false;
     const unsigned count = *data++;
-    if (count == 0 || count > FormatCount) return false;
+    if (count == 0 || count > FormatCount || size > 32 * MiB + 1 + 5 * count) return false;
     --size;
     Payload decoded;
     std::array<bool, FormatCount> used{};
@@ -187,7 +196,8 @@ bool decodePayload(const uint8_t* data, size_t size, Payload* output) {
         std::memcpy(&length, data, sizeof(length));
         data += sizeof(length);
         size -= sizeof(uint8_t) + sizeof(uint32_t);
-        if (length > size || !validPart(format, length, used)) return false;
+        if (length > size || !validPart(format, length, used) ||
+            !validClipboardPart(static_cast<Format>(format), data, length)) return false;
         if (output) decoded.push_back({static_cast<Format>(format), {data, data + length}});
         data += length;
         size -= length;
@@ -203,31 +213,36 @@ bool insert(sqlite3* db, const Clip& clip, const std::vector<uint8_t>& payload) 
     return row && bindClip(row, clip) && row.bind(10, payload) && row.step() == SQLITE_DONE;
 }
 
-bool prune(sqlite3* db, int64_t keep) {
-    auto oldest = std::string("SELECT id FROM clips WHERE NOT ") + Library +
-                  " AND id<>? ORDER BY copied ASC,id ASC";
-    // A freshly saved ordinary item takes one of the 300 slots even if its timestamp was edited.
-    const auto excess = std::string("DELETE FROM clips WHERE id IN (SELECT id FROM clips WHERE NOT ") +
-        Library + " AND id<>? ORDER BY copied DESC,id DESC LIMIT -1 OFFSET "
-        "(300-(SELECT COUNT(*) FROM clips WHERE id=? AND NOT " + Library + ")))";
+bool storageUsage(sqlite3* db, int64_t& amount, int64_t& bytes) {
+    Statement totals(db, "SELECT COUNT(*),COALESCE(SUM(length(payload)),0) FROM clips");
+    if (!totals || totals.step() != SQLITE_ROW) return false;
+    amount = totals.number(0);
+    bytes = totals.number(1);
+    return true;
+}
+
+bool prune(sqlite3* db, int64_t keep, int64_t backup = 0) {
+    // Protect bound clips from both limits. Their slots would otherwise cascade away.
+    const auto ordinary = std::string("NOT ") + Library + " AND id NOT IN (SELECT clip_id FROM shortcuts)";
+    const auto eligible = ordinary + " AND id NOT IN (?1,?2)";
+    const auto oldest = "SELECT id FROM clips WHERE " + eligible + " ORDER BY copied ASC,id ASC";
+    // Reserve slots for edited timestamps and for a rich-text backup saved at the same time.
+    const auto excess = "DELETE FROM clips WHERE id IN (SELECT id FROM clips WHERE " + eligible +
+        " ORDER BY copied DESC,id DESC LIMIT -1 OFFSET (300-(SELECT COUNT(*) FROM clips "
+        "WHERE id IN (?1,?2) AND " + ordinary + ")))";
     Statement trim(db, excess.c_str());
-    if (!trim || !trim.bind(1, keep) || !trim.bind(2, keep) || trim.step() != SQLITE_DONE) return false;
+    if (!trim || !trim.bind(1, keep) || !trim.bind(2, backup) || trim.step() != SQLITE_DONE) return false;
 
     int64_t amount = 0;
     int64_t bytes = 0;
-    {
-        Statement totals(db, "SELECT COUNT(*),COALESCE(SUM(length(payload)),0) FROM clips");
-        if (!totals || totals.step() != SQLITE_ROW) return false;
-        amount = totals.number(0);
-        bytes = totals.number(1);
-    }
+    if (!storageUsage(db, amount, bytes)) return false;
     while (amount > MaxClips || bytes > MaxStoredPayload) {
         int64_t id = 0;
         int64_t length = 0;
         {
             const auto query = "SELECT id,length(payload) FROM clips WHERE id=(" + oldest + " LIMIT 1)";
             Statement item(db, query.c_str());
-            if (!item || !item.bind(1, keep) || item.step() != SQLITE_ROW) return false;
+            if (!item || !item.bind(1, keep) || !item.bind(2, backup) || item.step() != SQLITE_ROW) return false;
             id = item.number(0);
             length = item.number(1);
         }
@@ -259,7 +274,10 @@ bool readText(std::istream& in, std::wstring& value, size_t limit) {
     uint32_t count = 0;
     if (!readNumber(in, count) || count > limit) return false;
     value.resize(count);
-    return static_cast<bool>(in.read(reinterpret_cast<char*>(value.data()), count * sizeof(wchar_t)));
+    if (!in.read(reinterpret_cast<char*>(value.data()), count * sizeof(wchar_t))) return false;
+    return value.find(L'\0') == value.npos &&
+           (value.empty() || WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, value.data(),
+               static_cast<int>(value.size()), nullptr, 0, nullptr, nullptr) > 0);
 }
 
 bool writeClip(std::ostream& out, const Clip& clip, const uint8_t* payload, size_t size) {
@@ -283,7 +301,10 @@ bool readLibraryClip(std::istream& in, Clip& clip, std::vector<uint8_t>& payload
         !readText(in, clip.keyword, KeywordLimit) || !readNumber(in, size) || size > MaxPayload) return false;
     clip.kind = static_cast<Kind>(kind);
     clip.pinned = pinned != 0;
-    if (!clip.pinned && clip.group.empty() && clip.keyword.empty()) return false;
+    if (clip.pinned) {
+        std::replace(clip.group.begin(), clip.group.end(), L'/', L'\\');
+        if (!validGroup(clip.group)) return false;
+    } else if (clip.group.empty() && clip.keyword.empty()) return false;
     payload.resize(size);
     return in.read(reinterpret_cast<char*>(payload.data()), size) && decodePayload(payload.data(), size, nullptr);
 }
@@ -316,15 +337,43 @@ bool Store::open() {
         sqlite3_busy_timeout(db_, 500);
         sqlite3_limit(db_, SQLITE_LIMIT_LENGTH, static_cast<int>(MaxPayload + MiB));
         const char* schema =
-            "PRAGMA foreign_keys=ON;PRAGMA cache_size=-512;PRAGMA synchronous=FULL;"
+            "PRAGMA foreign_keys=ON;PRAGMA trusted_schema=OFF;PRAGMA cache_size=-512;PRAGMA synchronous=FULL;"
             "CREATE TABLE IF NOT EXISTS clips("
             "id INTEGER PRIMARY KEY AUTOINCREMENT,copied INTEGER NOT NULL,kind INTEGER NOT NULL,"
             "pinned INTEGER NOT NULL,title TEXT NOT NULL,preview TEXT NOT NULL,source TEXT NOT NULL,"
             "group_name TEXT NOT NULL,tags TEXT NOT NULL,keyword TEXT NOT NULL,payload BLOB NOT NULL);"
             "CREATE INDEX IF NOT EXISTS clips_copied ON clips(copied DESC,id DESC);"
             "CREATE TABLE IF NOT EXISTS shortcuts(slot INTEGER PRIMARY KEY CHECK(slot BETWEEN 1 AND 9),"
-            "clip_id INTEGER NOT NULL REFERENCES clips(id) ON DELETE CASCADE);";
-        if (execute(db_, schema) && refresh()) return true;
+            "clip_id INTEGER NOT NULL REFERENCES clips(id) ON DELETE CASCADE);"
+            "CREATE TABLE IF NOT EXISTS favorite_notes(clip_id INTEGER PRIMARY KEY REFERENCES clips(id) ON DELETE CASCADE);"
+            "CREATE TABLE IF NOT EXISTS favorite_names(clip_id INTEGER PRIMARY KEY REFERENCES favorite_notes(clip_id) "
+            "ON DELETE CASCADE, filename TEXT NOT NULL COLLATE NOCASE UNIQUE);"
+            "CREATE TABLE IF NOT EXISTS favorite_file_ids(clip_id INTEGER PRIMARY KEY REFERENCES favorite_notes(clip_id) "
+            "ON DELETE CASCADE, identity TEXT NOT NULL);"
+            "CREATE TABLE IF NOT EXISTS favorite_config(id INTEGER PRIMARY KEY CHECK(id=1),folder TEXT NOT NULL);";
+        if (execute(db_, schema) && refresh()) {
+            favorites_ = folder_ / L"Favorites";
+            Statement config(db_, "SELECT folder FROM favorite_config WHERE id=1");
+            if (config && config.step() == SQLITE_ROW) {
+                const std::filesystem::path path(config.text(0));
+                if (path.is_absolute()) favorites_ = path;
+            }
+            return true;
+        }
+    }
+    if (db_) sqlite3_close(db_);
+    db_ = nullptr;
+    return false;
+}
+
+bool Store::openReadOnly() {
+    if (db_) return true;
+    const auto database = (folder_ / L"clipnest.sqlite3").u8string();
+    if (sqlite3_open_v2(database.c_str(), &db_, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK) {
+        sqlite3_busy_timeout(db_, 100);
+        sqlite3_limit(db_, SQLITE_LIMIT_LENGTH, static_cast<int>(MaxPayload + MiB));
+        execute(db_, "PRAGMA trusted_schema=OFF;PRAGMA cache_size=-512;");
+        return true;
     }
     if (db_) sqlite3_close(db_);
     db_ = nullptr;
@@ -340,14 +389,588 @@ bool Store::refresh() {
     int result = SQLITE_DONE;
     while ((result = row.step()) == SQLITE_ROW) next.push_back(readClip(row));
     if (result != SQLITE_DONE) return false;
+    std::unordered_map<uint64_t, size_t> positions;
+    positions.reserve(next.size());
+    for (size_t i = 0; i < next.size(); ++i) positions.emplace(next[i].id, i);
+    positions_.swap(positions);
     items_.swap(next);
+    ++revision_;
     return true;
 }
 
-bool Store::capture(Clip clip, Payload payload) { return save(std::move(clip), payload, true); }
-bool Store::add(Clip clip, Payload payload) { return save(std::move(clip), payload, false); }
+const Clip* Store::find(uint64_t id) const {
+    const auto entry = positions_.find(id);
+    return entry != positions_.end() ? &items_[entry->second] : nullptr;
+}
 
-bool Store::save(Clip clip, const Payload& payload, bool deduplicate) {
+std::filesystem::path Store::favoriteFile(uint64_t id) const {
+    Statement row(db_, "SELECT filename FROM favorite_notes LEFT JOIN favorite_names USING(clip_id) WHERE clip_id=?");
+    if (!row || !row.bind(1, static_cast<int64_t>(id)) || row.step() != SQLITE_ROW) return {};
+    const auto name = row.text(0);
+    if (name.empty()) return plainDirectory(favorites_) ?
+        favorites_ / (L"CopiPop-" + std::to_wstring(id) + L".md") : std::filesystem::path{};
+    const std::filesystem::path part(name);
+    if (name.find_first_of(L"/:") != name.npos || name.find(L'\0') != name.npos ||
+        part.has_root_path() || _wcsicmp(part.extension().c_str(), L".md") != 0) return {};
+    const auto dir = groupPath(favorites_, part.parent_path().wstring());
+    return dir.empty() ? std::filesystem::path{} : dir / part.filename();
+}
+
+std::filesystem::path Store::assignNoteName(const NoteChanges& files, const Clip& clip,
+                                             const std::filesystem::path& previous) {
+    const auto id = static_cast<int64_t>(clip.id);
+    const auto dir = groupPath(files.directory(), clip.group, true);
+    if (dir.empty()) return {};
+    Statement mark(db_, "INSERT OR IGNORE INTO favorite_notes VALUES(?)");
+    if (!mark || !mark.bind(1, id) || mark.step() != SQLITE_DONE) return {};
+    for (unsigned attempt = 1; attempt <= 10000; ++attempt) {
+        const auto leaf = noteFileName(clip.title, dir.native().size(), attempt);
+        if (leaf.empty()) return {};
+        const auto path = dir / leaf;
+        const auto name = path.lexically_relative(files.directory()).wstring();
+        std::error_code error;
+        if (std::filesystem::exists(path, error) &&
+            CompareStringOrdinal(path.c_str(), -1, previous.c_str(), -1, TRUE) != CSTR_EQUAL) continue;
+        if (error) return {};
+        // Also reserve names of temporarily missing files. A sibling's name must
+        // remain stable when one of several identically titled clips is removed.
+        Statement taken(db_, "SELECT 1 FROM favorite_names WHERE filename=? AND clip_id<>?");
+        if (!taken || !taken.bind(1, name) || !taken.bind(2, id)) return {};
+        const auto result = taken.step();
+        if (result == SQLITE_ROW) continue;
+        if (result != SQLITE_DONE) return {};
+        Statement save(db_, "INSERT INTO favorite_names(clip_id,filename) VALUES(?,?) "
+                            "ON CONFLICT(clip_id) DO UPDATE SET filename=excluded.filename");
+        if (!save || !save.bind(1, id) || !save.bind(2, name) || save.step() != SQLITE_DONE) return {};
+        return path;
+    }
+    return {};
+}
+
+// Write only newly pinned or migrated clips. A registered note with a missing
+// file must go through reconciliation, never through file creation.
+bool Store::materializeNotes(NoteChanges& files, bool all) {
+    auto query = std::string("SELECT ") + Columns + " FROM clips WHERE pinned<>0";
+    if (!all) query += " AND id NOT IN (SELECT clip_id FROM favorite_names)";
+    query += " ORDER BY id";
+    std::vector<Clip> pending;
+    {
+        Statement rows(db_, query.c_str());
+        if (!rows) return false;
+        int result;
+        while ((result = rows.step()) == SQLITE_ROW) pending.push_back(readClip(rows));
+        if (result != SQLITE_DONE) return false;
+    }
+    if (!all && !pending.empty() && !ensureFavoritesFolder()) return false;
+    for (const auto& clip : pending) {
+        // A registered numeric note may contain unsynchronized external edits.
+        // Rename the file itself, never regenerate it from the cached text.
+        const auto old = all ? std::filesystem::path{} : favoriteFile(clip.id);
+        Payload payload;
+        if (all) {
+            // Switching back to a previous folder can find our own backup.
+            // Reuse an exact match instead of creating and importing a sibling.
+            const auto registered = favoriteFile(clip.id);
+            const auto dir = groupPath(files.directory(), clip.group, true);
+            if (dir.empty()) return false;
+            const auto existing = dir / registered.filename();
+            if (!registered.empty() && readPayload(clip.id, payload) == PayloadRead::Loaded &&
+                files.matches(existing, clip, payload)) {
+                if (!recordIdentity(clip.id, existing)) return false;
+                continue;
+            }
+        }
+        const auto path = assignNoteName(files, clip, old);
+        if (path.empty()) return false;
+        std::error_code error;
+        if (!old.empty() && std::filesystem::exists(old, error)) {
+            if (!files.rename(old, path) || !recordIdentity(clip.id, path)) return false;
+            continue;
+        }
+        if (error) return false;
+        if (readPayload(clip.id, payload) != PayloadRead::Loaded || !files.create(path, clip, payload) ||
+            !recordIdentity(clip.id, path)) return false;
+    }
+    return true;
+}
+
+bool Store::createGroup(const std::wstring& group) {
+    if (group.empty() || !ensureFavoritesFolder()) return false;
+    const auto target = groupPath(favorites_, group);
+    return !target.empty() && GetFileAttributesW(target.c_str()) == INVALID_FILE_ATTRIBUTES &&
+           !groupPath(favorites_, group, true).empty();
+}
+
+// A short group name can still put a child file outside the range of
+// Windows APIs we use. Check the complete subtree before moving anything.
+static bool canRelocateGroup(const std::filesystem::path& from, const std::filesystem::path& to) {
+    namespace fs = std::filesystem;
+    if (!plainDirectory(from) || to.native().size() >= MAX_PATH) return false;
+    std::error_code error;
+    for (fs::recursive_directory_iterator it(from, error), end; !error && it != end; it.increment(error)) {
+        const auto& path = it->path();
+        const auto attributes = GetFileAttributesW(path.c_str());
+        if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_REPARSE_POINT) ||
+            (to / path.lexically_relative(from)).native().size() >= MAX_PATH) return false;
+    }
+    return !error;
+}
+
+bool Store::renameGroup(const std::wstring& group, const std::wstring& next) {
+    if (group.empty() || next.empty() || group == next) return false;
+    const auto from = groupPath(favorites_, group);
+    const auto to = groupPath(favorites_, next);
+    if (from.empty() || to.empty() || from.parent_path() != to.parent_path()) return false;
+    return canRelocateGroup(from, to) && MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_WRITE_THROUGH) != FALSE;
+}
+
+bool Store::moveGroup(const std::wstring& group, const std::wstring& parent) {
+    namespace fs = std::filesystem;
+    if (group.empty() || !validGroup(group) || !validGroup(parent)) return false;
+    const auto from = groupPath(favorites_, group);
+    const auto dest = groupPath(favorites_, parent);
+    if (from.empty() || dest.empty() || from.parent_path() == dest) return false;
+    for (auto p = fs::path(parent); !p.empty(); p = p.parent_path()) {
+        if (CompareStringOrdinal(p.c_str(), -1, group.c_str(), -1, TRUE) == CSTR_EQUAL) return false;
+    }
+    const auto next = dest / from.filename();
+    if (GetFileAttributesW(next.c_str()) != INVALID_FILE_ATTRIBUTES || !canRelocateGroup(from, next)) return false;
+    return MoveFileExW(from.c_str(), next.c_str(), MOVEFILE_WRITE_THROUGH) != FALSE;
+}
+
+bool Store::moveFavorites(const std::vector<uint64_t>& ids, const std::wstring& target) {
+    if (!db_ || ids.empty() || ids.size() > items_.size() ||
+        std::set<uint64_t>(ids.begin(), ids.end()).size() != ids.size()) return false;
+    const auto dir = groupPath(favorites_, target);
+    std::error_code error;
+    if (dir.empty() || !std::filesystem::is_directory(dir, error)) return false;
+    Transaction tx(db_);
+    if (!tx) return false;
+    NoteChanges files(favorites_);
+    for (const auto id : ids) {
+        const auto* it = find(id);
+        if (!it || !it->pinned) return false;
+        if (it->group == target) continue;
+        auto moved = *it;
+        moved.group = target;
+        Statement row(db_, "UPDATE clips SET group_name=? WHERE id=? AND pinned<>0");
+        if (!updateNote(files, moved, nullptr) || !row || !row.bind(1, target) ||
+            !row.bind(2, static_cast<int64_t>(id)) || row.step() != SQLITE_DONE ||
+            sqlite3_changes(db_) != 1) return false;
+    }
+    if (!tx.commit()) return false;
+    files.commit();
+    return refresh();
+}
+
+bool Store::changeFavoritesFolder(const std::filesystem::path& path) {
+    if (!db_ || !path.is_absolute()) return false;
+    std::error_code error;
+    if (path != path.lexically_normal() || path == path.root_path()) return false;
+    if (std::filesystem::equivalent(path, favorites_, error)) return plainDirectory(path);
+    // Check ancestry before creating anything, including when a nested path doesn't yet exist.
+    // Never import the old tree as a child of its own copy, or vice versa.
+    for (auto p = path.parent_path(); !p.empty(); p = p.parent_path()) {
+        if (_wcsicmp(p.c_str(), favorites_.c_str()) == 0 || std::filesystem::equivalent(p, favorites_, error))
+            return false;
+        if (p == p.root_path()) break;
+    }
+    for (auto p = favorites_.parent_path(); !p.empty(); p = p.parent_path()) {
+        if (_wcsicmp(p.c_str(), path.c_str()) == 0 || std::filesystem::equivalent(p, path, error)) return false;
+        if (p == p.root_path()) break;
+    }
+    std::filesystem::create_directories(path, error);
+    if (error || !plainDirectory(path)) return false;
+    Transaction tx(db_);
+    NoteChanges files(path);
+    for (const auto& group : groups_) if (groupPath(path, group, true).empty()) return false;
+    if (!tx || !materializeNotes(files, true)) return false;
+    Statement save(db_, "INSERT OR REPLACE INTO favorite_config VALUES(1,?)");
+    const bool portable = std::filesystem::equivalent(path, folder_ / L"Favorites", error);
+    if (!save || !save.bind(1, portable ? std::wstring{} : path.wstring()) ||
+        save.step() != SQLITE_DONE || !tx.commit()) return false;
+    files.commit();
+    favorites_ = path;
+    missingSince_.clear();
+    lastRead_.clear();
+    return true;
+}
+
+bool Store::recordIdentity(uint64_t id, const std::filesystem::path& path) {
+    const auto key = noteIdentity(path);
+    if (key.empty()) return true; // Preserve the last known identity during a temporary lock.
+    Statement save(db_, "INSERT OR REPLACE INTO favorite_file_ids(clip_id,identity) VALUES(?,?)");
+    return save && save.bind(1, static_cast<int64_t>(id)) && save.bind(2, key) && save.step() == SQLITE_DONE;
+}
+
+// Bind an existing file in the caller's transaction. save() would export it
+// again under a different name, which would turn into another new favorite.
+bool Store::adoptNote(const std::filesystem::path& path, const std::wstring& body,
+                      const std::vector<uint8_t>& encoded) {
+    Clip clip;
+    clip.kind = Kind::Markdown;
+    clip.pinned = true;
+    clip.title = path.stem().wstring();
+    const auto relative = path.lexically_relative(favorites_);
+    clip.group = relative.parent_path().wstring();
+    clip.text = body.substr(0, TextLimit + 1);
+    clip.source = L"Markdown";
+    if (!normalize(clip) || !insert(db_, clip, encoded)) return false;
+    const auto id = sqlite3_last_insert_rowid(db_);
+    Statement mark(db_, "INSERT INTO favorite_notes(clip_id) VALUES(?)");
+    Statement name(db_, "INSERT INTO favorite_names(clip_id,filename) VALUES(?,?)");
+    return mark && mark.bind(1, id) && mark.step() == SQLITE_DONE &&
+           name && name.bind(1, id) && name.bind(2, relative.wstring()) &&
+           name.step() == SQLITE_DONE && recordIdentity(id, path);
+}
+
+bool Store::reconcileNotes(NoteChanges& edits, std::vector<std::wstring>& groups, bool& changed, bool& complete,
+                           NoteStamps& nextRead) {
+    namespace fs = std::filesystem;
+    std::map<int64_t, const Clip*> byId;
+    for (const auto& clip : items_)
+        if (clip.pinned) byId.emplace(static_cast<int64_t>(clip.id), &clip);
+    struct Note {
+        int64_t id;
+        std::wstring name, key;
+        const Clip* clip;
+        const fs::path* match = nullptr;
+    };
+    std::vector<Note> notes;
+    {
+        Statement rows(db_, "SELECT n.clip_id,n.filename,f.identity FROM favorite_names n "
+                            "LEFT JOIN favorite_file_ids f ON n.clip_id=f.clip_id");
+        if (!rows) return false;
+        int result;
+        while ((result = rows.step()) == SQLITE_ROW) {
+            const auto id = rows.number(0);
+            const auto it = byId.find(id);
+            if (it != byId.end()) notes.push_back({id, rows.text(1), rows.text(2), it->second});
+        }
+        if (result != SQLITE_DONE) return false;
+    }
+    // Older builds kept the group only in SQLite. Move the registered file
+    // once, and only if it hasn't already been moved by the user.
+    for (auto& note : notes) {
+        if (note.clip->group.empty() || fs::path(note.name).has_parent_path()) continue;
+        const auto old = favoriteFile(note.id);
+        if (old.empty() || GetFileAttributesW(old.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
+        Clip grouped = *note.clip;
+        if (!normalize(grouped)) { complete = false; continue; }
+        if (!note.key.empty() && noteIdentity(old) != note.key) continue;
+        const auto next = assignNoteName(edits, grouped, old);
+        if (next.empty() || !edits.rename(old, next)) return false;
+        if (grouped.kind == Kind::Image) {
+            Clip flat = grouped;
+            flat.group.clear();
+            if (!edits.update(next, noteBody(flat, {}), noteBody(grouped, {}))) return false;
+        }
+        if (!recordIdentity(note.id, next)) return false;
+        note.name = next.lexically_relative(favorites_).wstring();
+        note.key = noteIdentity(next);
+        changed = true;
+    }
+    struct File { fs::path path, relative; std::wstring key; bool claimed = false; };
+    std::vector<File> files;
+    std::map<std::wstring, size_t> identities;
+    std::map<fs::path, std::wstring> stamps;
+    std::error_code error;
+    for (fs::recursive_directory_iterator it(favorites_, error), end; !error && it != end; it.increment(error)) {
+        const auto& path = it->path();
+        const auto attrs = GetFileAttributesW(path.c_str());
+        if (attrs == INVALID_FILE_ATTRIBUTES) return false; // Incomplete snapshot. Retry.
+        if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) { it.disable_recursion_pending(); continue; }
+        const auto relative = path.lexically_relative(favorites_);
+        if (attrs & FILE_ATTRIBUTE_DIRECTORY) {
+            if (!validGroup(relative.native())) it.disable_recursion_pending();
+            else groups.push_back(relative.native());
+            continue;
+        }
+        if (_wcsicmp(path.extension().c_str(), L".md") != 0) continue;
+        std::wstring stamp;
+        auto key = noteIdentity(path, &stamp);
+        stamps.emplace(relative, std::move(stamp));
+        if (!key.empty()) {
+            auto [pos, unique] = identities.emplace(key, files.size());
+            if (!unique) pos->second = SIZE_MAX; // Ambiguous hard links.
+        }
+        files.push_back({path, relative, std::move(key)});
+    }
+    if (error) return false;
+
+    std::sort(groups.begin(), groups.end());
+    // Resolve all file identities before looking at names. This also handles
+    // exchanging the names of two different files, even with identical bodies.
+    for (auto& note : notes) {
+        const auto found = identities.find(note.key);
+        if (found == identities.end() || found->second == SIZE_MAX) continue;
+        auto& file = files[found->second];
+        if (file.claimed) return false;
+        note.match = &file.relative;
+        file.claimed = true;
+    }
+    for (auto& note : notes) {
+        if (note.match) continue;
+        // Editors frequently replace a file on save, changing its identity.
+        for (auto& file : files) {
+            if (file.claimed || CompareStringOrdinal(file.relative.c_str(), -1,
+                    note.name.c_str(), -1, TRUE) != CSTR_EQUAL) continue;
+            note.match = &file.relative;
+            file.claimed = true;
+            if (file.key != note.key && !recordIdentity(note.id, file.path)) return false;
+            break;
+        }
+    }
+
+    // Some sync clients move by copy + delete, changing the file ID. Match
+    // orphaned files by body only when unique in both directions. For modern
+    // entries also require the same filename to avoid unrelated text matches.
+    const bool unclaimed = std::any_of(files.begin(), files.end(), [](const File& f) { return !f.claimed; });
+    std::map<std::wstring, Note*> legacy;
+    for (auto& note : notes) {
+        if (!unclaimed || note.match) continue;
+        if (!note.key.empty() && std::none_of(files.begin(), files.end(), [&](const File& f) {
+            return !f.claimed && fs::path(note.name).filename() == f.relative.filename();
+        })) continue;
+        Payload payload;
+        if (readPayload(note.clip->id, payload) != PayloadRead::Loaded) continue;
+        auto [pos, unique] = legacy.emplace(noteBody(*note.clip, payload), &note);
+        if (!unique) pos->second = nullptr;
+    }
+    if (!legacy.empty()) {
+        for (auto& file : files) {
+            std::wstring body;
+            if (file.claimed || !readNote(file.path, body)) continue;
+            auto found = legacy.find(body);
+            if (found == legacy.end() || !found->second) continue;
+            auto& note = *found->second;
+            if (!note.key.empty() && fs::path(note.name).filename() != file.relative.filename()) continue;
+            if (!note.match) note.match = &file.relative;
+            else { note.match = nullptr; found->second = nullptr; }
+        }
+        for (const auto& note : notes) {
+            if (!note.match) continue;
+            for (auto& file : files) if (note.match == &file.relative) file.claimed = true;
+        }
+    }
+
+    // A directory notification also fires between the two halves of a save.
+    // Require two complete scans separated in time before detaching a note.
+    const auto now = GetTickCount64();
+    std::map<int64_t, uint64_t> pending;
+    bool removed = false, reservedName = false;
+    for (const auto& note : notes) {
+        if (note.match) continue;
+        const auto previous = missingSince_.find(note.id);
+        const auto since = previous == missingSince_.end() ? now : previous->second;
+        const auto path = favoriteFile(note.id);
+        if (path.empty()) { complete = false; continue; }
+        const bool replacedByRename = std::any_of(notes.begin(), notes.end(), [&](const Note& other) {
+            return other.match && CompareStringOrdinal(other.match->c_str(), -1,
+                note.name.c_str(), -1, TRUE) == CSTR_EQUAL;
+        });
+        const auto attrs = GetFileAttributesW(path.c_str());
+        const auto reason = GetLastError();
+        if (!replacedByRename && (attrs != INVALID_FILE_ATTRIBUTES ||
+            (reason != ERROR_FILE_NOT_FOUND && reason != ERROR_PATH_NOT_FOUND) ||
+            GetFileAttributesW(favorites_.c_str()) == INVALID_FILE_ATTRIBUTES)) {
+            complete = false; // Inaccessible, reparse point, or directory offline.
+            continue;
+        }
+        if (now - since < 1500) {
+            pending.emplace(note.id, since);
+            reservedName |= replacedByRename;
+            continue;
+        }
+        // Keep the original ID, payload, metadata and shortcut. Move it to
+        // recent history so an old favorite survives normal history pruning.
+        Statement unpin(db_, "UPDATE clips SET pinned=0,group_name='',copied=max(copied,CAST(strftime('%s','now') AS INTEGER)) "
+                             "WHERE id=? AND pinned<>0");
+        Statement forget(db_, "DELETE FROM favorite_notes WHERE clip_id=?");
+        if (!unpin || !unpin.bind(1, note.id) || unpin.step() != SQLITE_DONE || sqlite3_changes(db_) != 1 ||
+            !forget || !forget.bind(1, note.id) || forget.step() != SQLITE_DONE) return false;
+        removed = true;
+    }
+    // Only the observation of a missing path survives a deferred rename. Never
+    // import the incoming file as the old clip while its old name is reserved.
+    missingSince_.swap(pending);
+    if (reservedName) return false;
+
+    // Free the old unique names inside the transaction before a batch rename.
+    // ':' cannot occur in a real Windows filename. No files are written here.
+    for (const auto& note : notes) {
+        if (!note.match || note.match->native() == note.name) continue;
+        Statement release(db_, "UPDATE favorite_names SET filename=':moving:'||clip_id WHERE clip_id=?");
+        if (!release || !release.bind(1, note.id) || release.step() != SQLITE_DONE) return false;
+    }
+    for (const auto& note : notes) {
+        if (!note.match || note.match->native() == note.name) continue;
+        const auto path = favorites_ / *note.match;
+        auto moved = *note.clip;
+        moved.group = note.match->parent_path().wstring();
+        if (note.match->filename() != fs::path(note.name).filename()) moved.title = note.match->stem().wstring();
+        if (moved.kind == Kind::Image && noteBody(*note.clip, {}) != noteBody(moved, {})) {
+            std::wstring current;
+            if (readNote(path, current) && current == noteBody(*note.clip, {}) &&
+                !edits.update(path, current, noteBody(moved, {}))) return false;
+        }
+        Statement name(db_, "UPDATE favorite_names SET filename=? WHERE clip_id=?");
+        Statement title(db_, "UPDATE clips SET title=?,group_name=? WHERE id=? AND pinned<>0");
+        if (!name || !name.bind(1, note.match->native()) || !name.bind(2, note.id) ||
+            name.step() != SQLITE_DONE || !title || !title.bind(1, moved.title) || !title.bind(2, moved.group) ||
+            !title.bind(3, note.id) || title.step() != SQLITE_DONE || !recordIdentity(note.id, path)) return false;
+        changed = true;
+    }
+    if (removed) {
+        if (!prune(db_, 0)) return false;
+        changed = true;
+    }
+    // Apply all external text edits in the same transaction. A successful scan
+    // refreshes the in-memory list once. The stamps contain no clipboard data.
+    int64_t count = -1, bytes = 0;
+    for (const auto& note : notes) {
+        if (!note.match || !isTextNote(*note.clip)) continue;
+        const auto& stamp = stamps.at(*note.match);
+        const auto previous = lastRead_.find(note.id);
+        if (!stamp.empty() && previous != lastRead_.end() && previous->second == stamp) {
+            nextRead.emplace(note.id, stamp);
+            continue;
+        }
+        std::wstring body;
+        Payload old;
+        if (!readNote(favorites_ / *note.match, body) ||
+            readPayload(note.id, old) != PayloadRead::Loaded) {
+            complete = false;
+            continue;
+        }
+        if (body != plainText(old)) {
+            if (count < 0 && !storageUsage(db_, count, bytes)) return false;
+            const auto encoded = encodePayload(makeTextPayload(body));
+            const bool rich = note.clip->kind == Kind::RichText;
+            int64_t delta = static_cast<int64_t>(encoded.size());
+            if (!rich) {
+                delta -= 1;
+                for (const auto& part : old) delta -= 5 + static_cast<int64_t>(part.bytes.size());
+            }
+            if (encoded.empty() || (rich && count >= MaxClips) || bytes + delta > MaxStoredPayload) {
+                complete = false;
+                continue;
+            }
+            auto updated = *note.clip;
+            updated.kind = Kind::Markdown;
+            updated.group = note.match->parent_path().wstring();
+            if (note.match->filename() != fs::path(note.name).filename())
+                updated.title = note.match->stem().wstring();
+            updated.text = body.substr(0, TextLimit + 1);
+            if (!normalize(updated) || !replaceRow(updated, encoded, rich, rich)) return false;
+            if (rich) count = -1; // The backup may have displaced an ordinary history item.
+            else bytes += delta;
+            changed = true;
+        }
+        if (!stamp.empty()) nextRead.emplace(note.id, stamp);
+    }
+    // New files must not evict clipboard history. A single oversized import
+    // should not roll back successful renames and removals.
+    for (const auto& file : files) {
+        if (file.claimed) continue;
+        if (!file.key.empty() && identities.at(file.key) == SIZE_MAX) continue;
+        if (count < 0 && !storageUsage(db_, count, bytes)) return false;
+        if (count >= MaxClips) { complete = false; break; }
+        std::wstring body;
+        if (!readNote(file.path, body)) { complete = false; continue; }
+        const auto encoded = encodePayload(makeTextPayload(body));
+        const auto size = static_cast<int64_t>(encoded.size());
+        if (!size || bytes + size > MaxStoredPayload) { complete = false; continue; }
+        if (!adoptNote(file.path, body, encoded)) return false;
+        const auto& stamp = stamps.at(file.relative);
+        if (!stamp.empty()) nextRead.emplace(sqlite3_last_insert_rowid(db_), stamp);
+        ++count;
+        bytes += size;
+        changed = true;
+    }
+    return true;
+}
+
+bool Store::ensureFavoritesFolder() {
+    std::error_code error;
+    if (plainDirectory(favorites_)) return true;
+    if (GetFileAttributesW(favorites_.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        missingSince_.clear();
+        return false;
+    }
+    // Never turn a missing drive or a moved folder into a mass unpin.
+    Statement known(db_, "SELECT 1 FROM favorite_names LIMIT 1");
+    if (!known || known.step() != SQLITE_DONE) { missingSince_.clear(); return false; }
+    std::filesystem::create_directories(favorites_, error);
+    return !error && plainDirectory(favorites_);
+}
+
+bool Store::syncFavorites(bool& changed, bool forceRead) {
+    changed = false;
+    if (forceRead) lastRead_.clear();
+    if (!db_ || !ensureFavoritesFolder()) return false;
+    bool ok = true;
+    std::vector<std::wstring> groups;
+    NoteStamps nextRead;
+    {
+        Transaction tx(db_);
+        NoteChanges files(favorites_);
+        if (!tx || !materializeNotes(files, false) ||
+            !reconcileNotes(files, groups, changed, ok, nextRead) || !tx.commit()) {
+            changed = false;
+            return false;
+        }
+        files.commit();
+    }
+    if (changed && !refresh()) return false;
+    if (groups != groups_) { groups_ = std::move(groups); changed = true; }
+    lastRead_.swap(nextRead);
+    return ok;
+}
+
+bool Store::updateNote(NoteChanges& files, const Clip& clip, const Payload* replacement) {
+    const auto* it = find(clip.id);
+    if (!it) return false;
+    if (!it->pinned && !clip.pinned) return true;
+    if (it->pinned && clip.pinned) {
+        const auto old = favoriteFile(clip.id);
+        if (old.empty()) return false;
+        if (replacement) {
+            Payload previous;
+            if (readPayload(clip.id, previous) != PayloadRead::Loaded ||
+                !files.update(old, plainText(previous), plainText(*replacement))) return false;
+        }
+        if (it->title == clip.title && it->group == clip.group)
+            return !replacement || recordIdentity(clip.id, old);
+        if (clip.kind == Kind::Image && noteBody(*it, {}) != noteBody(clip, {}) &&
+            !files.update(old, noteBody(*it, {}), noteBody(clip, {}))) return false;
+        const auto next = assignNoteName(files, clip, old);
+        return !next.empty() && files.rename(old, next) && recordIdentity(clip.id, next);
+    }
+    Payload previous;
+    if (readPayload(clip.id, previous) != PayloadRead::Loaded) return false;
+    if (!it->pinned) {
+        if (!ensureFavoritesFolder()) return false;
+        const auto path = assignNoteName(files, clip);
+        return !path.empty() && files.create(path, clip, replacement ? *replacement : previous) &&
+               recordIdentity(clip.id, path);
+    }
+    const auto path = favoriteFile(clip.id);
+    if (path.empty() || !files.remove(path, *it, previous)) return false;
+    Statement forget(db_, "DELETE FROM favorite_notes WHERE clip_id=?");
+    return forget && forget.bind(1, static_cast<int64_t>(clip.id)) && forget.step() == SQLITE_DONE;
+}
+
+bool Store::capture(Clip clip, Payload payload, uint64_t* savedId) {
+    return save(std::move(clip), payload, true, savedId);
+}
+
+bool Store::add(Clip clip, Payload payload, uint64_t* savedId) {
+    return save(std::move(clip), payload, false, savedId);
+}
+
+bool Store::save(Clip clip, const Payload& payload, bool deduplicate, uint64_t* savedId) {
+    if (savedId) *savedId = 0;
     if (!db_ || !normalize(clip)) return false;
     const auto encoded = encodePayload(payload);
     if (encoded.empty()) return false;
@@ -355,63 +978,156 @@ bool Store::save(Clip clip, const Payload& payload, bool deduplicate) {
     Transaction edit(db_);
     if (!edit) return false;
     if (deduplicate && !items_.empty()) {
+        const auto id = items_.front().id;
+        // A user-authored template must not lose expansion on an identical copy.
+        const auto& recentSource = items_.front().source == manualSource ? items_.front().source : clip.source;
         Statement recent(db_, "UPDATE clips SET copied=?,source=? WHERE id=? AND payload=?");
-        if (!recent || !recent.bind(1, clip.copied) || !recent.bind(2, clip.source) ||
+        if (!recent || !recent.bind(1, clip.copied) || !recent.bind(2, recentSource) ||
             !recent.bind(3, static_cast<int64_t>(items_.front().id)) || !recent.bind(4, encoded) ||
             recent.step() != SQLITE_DONE) return false;
-        if (sqlite3_changes(db_) != 0) return edit.commit() && refresh();
+        if (sqlite3_changes(db_) != 0) {
+            if (!edit.commit() || !refresh()) return false;
+            if (savedId) *savedId = id;
+            return true;
+        }
     }
-    return insert(db_, clip, encoded) && prune(db_, sqlite3_last_insert_rowid(db_)) && edit.commit() && refresh();
+    NoteChanges files(favorites_);
+    if (!insert(db_, clip, encoded)) return false;
+    const auto id = sqlite3_last_insert_rowid(db_);
+    if (!prune(db_, id) || (clip.pinned && !materializeNotes(files, false)) || !edit.commit()) return false;
+    files.commit();
+    if (!refresh()) return false;
+    if (savedId) *savedId = static_cast<uint64_t>(id);
+    return true;
 }
 
 bool Store::update(Clip clip) {
     if (!db_ || !normalize(clip)) return false;
+    if (!clip.pinned && !favoriteFile(clip.id).empty()) clip.group.clear();
     Transaction edit(db_);
-    if (!edit) return false;
+    NoteChanges files(favorites_);
+    if (!edit || !updateNote(files, clip, nullptr)) return false;
     Statement row(db_, "UPDATE clips SET copied=?,kind=?,pinned=?,title=?,preview=?,source=?,group_name=?,tags=?,"
                        "keyword=? WHERE id=?");
     const auto id = static_cast<int64_t>(clip.id);
-    return row && bindClip(row, clip) && row.bind(10, id) && row.step() == SQLITE_DONE &&
-           sqlite3_changes(db_) > 0 && prune(db_, id) && edit.commit() && refresh();
+    if (!row || !bindClip(row, clip) || !row.bind(10, id) || row.step() != SQLITE_DONE ||
+        sqlite3_changes(db_) != 1 || !prune(db_, id) || !edit.commit()) return false;
+    files.commit();
+    return refresh();
 }
 
-bool Store::replace(Clip clip, Payload payload) {
+bool Store::replace(Clip clip, Payload payload, bool preserveRich) {
     if (!db_ || !normalize(clip)) return false;
+    if (!clip.pinned && !favoriteFile(clip.id).empty()) clip.group.clear();
     const auto encoded = encodePayload(payload);
     if (encoded.empty()) return false;
 
     Transaction edit(db_);
-    if (!edit) return false;
-    Statement row(db_, "UPDATE clips SET copied=?,kind=?,pinned=?,title=?,preview=?,source=?,group_name=?,tags=?,"
-                       "keyword=?,payload=? WHERE id=?");
-    const auto id = static_cast<int64_t>(clip.id);
-    return row && bindClip(row, clip) && row.bind(10, encoded) && row.bind(11, id) && row.step() == SQLITE_DONE &&
-           sqlite3_changes(db_) > 0 && prune(db_, id) && edit.commit() && refresh();
+    NoteChanges files(favorites_);
+    if (!edit || !updateNote(files, clip, &payload)) return false;
+    if (!replaceRow(clip, encoded, preserveRich, true) || !edit.commit()) return false;
+    files.commit();
+    return refresh();
 }
 
-bool Store::erase(uint64_t id) {
-    if (!db_) return false;
-    Statement row(db_, "DELETE FROM clips WHERE id=?");
-    return row && row.bind(1, static_cast<int64_t>(id)) && row.step() == SQLITE_DONE &&
-           sqlite3_changes(db_) > 0 && refresh();
+bool Store::replaceRow(const Clip& clip, const std::vector<uint8_t>& encoded, bool preserveRich, bool trimHistory) {
+    const auto id = static_cast<int64_t>(clip.id);
+    int64_t original = 0;
+    if (preserveRich) {
+        // Copy the original formats atomically. The edited row keeps its ID, pins and shortcut bindings.
+        Statement backup(db_, "INSERT INTO clips(copied,kind,pinned,title,preview,source,group_name,tags,keyword,payload) "
+            "SELECT ?,kind,0,'[原富文本] ' || substr(title,1,240),preview,source,'','','',payload "
+            "FROM clips WHERE id=? AND kind=?");
+        if (!backup || !backup.bind(1, std::max<int64_t>(1, clip.copied - 1)) || !backup.bind(2, id) ||
+            !backup.bind(3, static_cast<int64_t>(Kind::RichText)) ||
+            backup.step() != SQLITE_DONE || sqlite3_changes(db_) != 1) return false;
+        original = sqlite3_last_insert_rowid(db_);
+    }
+    Statement row(db_, "UPDATE clips SET copied=?,kind=?,pinned=?,title=?,preview=?,source=?,group_name=?,tags=?,"
+                       "keyword=?,payload=? WHERE id=?");
+    if (!row || !bindClip(row, clip) || !row.bind(10, encoded) || !row.bind(11, id) ||
+        row.step() != SQLITE_DONE || sqlite3_changes(db_) != 1) return false;
+    return !trimHistory || prune(db_, id, original);
+}
+
+bool Store::eraseMany(const std::vector<uint64_t>& ids) {
+    if (!db_ || ids.empty() || ids.size() > items_.size()) return false;
+    const std::set<uint64_t> unique(ids.begin(), ids.end());
+    if (unique.size() != ids.size() || unique.count(0)) return false;
+    Transaction edit(db_);
+    if (!edit) return false;
+    NoteChanges files(favorites_);
+    for (const auto id : ids) {
+        Clip removed;
+        removed.id = id;
+        if (!updateNote(files, removed, nullptr)) return false;
+        Statement row(db_, "DELETE FROM clips WHERE id=?");
+        if (!row || !row.bind(1, static_cast<int64_t>(id)) || row.step() != SQLITE_DONE ||
+            sqlite3_changes(db_) != 1) return false;
+    }
+    if (!edit.commit()) return false;
+    files.commit();
+    return refresh();
 }
 
 bool Store::load(uint64_t id, Payload& payload) const {
+    if (readPayload(id, payload) != PayloadRead::Loaded) return false;
+    const auto* it = find(id);
+    if (it && it->pinned && isTextNote(*it)) {
+        std::wstring body;
+        const auto path = favoriteFile(id);
+        // During a filename swap another note can briefly occupy this path.
+        // Keep using the cached payload until reconciliation confirms the mapping.
+        Statement identity(db_, "SELECT identity FROM favorite_file_ids WHERE clip_id=?");
+        if (identity && identity.bind(1, static_cast<int64_t>(id)) && identity.step() == SQLITE_ROW &&
+            !path.empty() && noteIdentity(path) == identity.text(0) &&
+            readNote(path, body) && body != plainText(payload)) payload = makeTextPayload(body);
+    }
+    return !payload.empty();
+}
+
+PayloadRead Store::readPayload(uint64_t id, Payload& payload) const {
     payload.clear();
-    if (!db_) return false;
+    if (!db_) return PayloadRead::Unavailable;
     Statement row(db_, "SELECT payload FROM clips WHERE id=?");
-    if (!row || !row.bind(1, static_cast<int64_t>(id)) || row.step() != SQLITE_ROW) return false;
-    const auto* bytes = row.blob(0);
-    return decodePayload(bytes, row.bytes(0), &payload);
+    const int result = row && row.bind(1, static_cast<int64_t>(id)) ? row.step() : sqlite3_errcode(db_);
+    if (result == SQLITE_BUSY || result == SQLITE_LOCKED) return PayloadRead::Busy;
+    if (result != SQLITE_ROW || !decodePayload(row.blob(0), row.bytes(0), &payload))
+        return PayloadRead::Unavailable;
+    return PayloadRead::Loaded;
 }
 
 bool Store::exportLibrary(const std::filesystem::path& file) const {
     if (!db_ || file.empty()) return false;
     std::error_code error;
-    if (std::filesystem::equivalent(file, folder_ / L"clipnest.sqlite3", error)) return false;
-
-    auto temporary = file;
-    temporary += L".tmp-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64());
+    // A save dialog can return an arbitrary extension. Never replace a
+    // managed Markdown file or attachment with a binary backup.
+    const auto leaf = file.filename().wstring();
+    // Win32 silently removes a trailing space or dot from a normal path.
+    // Reject ambiguous names (including NTFS alternate streams) before I/O.
+    if (leaf.empty() || leaf.back() == L'.' || leaf.back() == L' ' ||
+        leaf.find(L':') != leaf.npos || leaf.find(L'\0') != leaf.npos) return false;
+    const auto parent = std::filesystem::canonical(file.has_parent_path() ?
+        file.parent_path() : std::filesystem::path(L"."), error);
+    if (error) return false;
+    const auto ext = file.extension().wstring();
+    if (!_wcsicmp(ext.c_str(), L".md") || !_wcsicmp(ext.c_str(), L".png")) {
+        for (auto dir = parent; !dir.empty(); dir = dir.parent_path()) {
+            if (std::filesystem::equivalent(dir, favorites_, error)) return false;
+            if (dir == dir.root_path()) break;
+        }
+    }
+    const auto database = folder_ / L"clipnest.sqlite3";
+    const bool ownDirectory = std::filesystem::equivalent(parent, folder_, error);
+    for (const auto suffix : {L"", L"-journal", L"-wal", L"-shm"}) {
+        const auto protectedFile = database.wstring() + suffix;
+        if ((ownDirectory && _wcsicmp(leaf.c_str(), (database.filename().wstring() + suffix).c_str()) == 0) ||
+            std::filesystem::equivalent(file, protectedFile, error)) return false;
+    }
+    GUID guid{};
+    wchar_t unique[40]{};
+    if (FAILED(CoCreateGuid(&guid)) || !StringFromGUID2(guid, unique, 40)) return false;
+    const auto temporary = file.parent_path() / (std::wstring(L".copipop-") + unique + L".tmp");
     std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
     const auto count = static_cast<uint32_t>(std::count_if(items_.begin(), items_.end(), [](const Clip& clip) {
         return clip.pinned || !clip.group.empty() || !clip.keyword.empty();
@@ -453,18 +1169,28 @@ bool Store::importLibrary(const std::filesystem::path& file) {
         Clip clip;
         if (!readLibraryClip(in, clip, payload) || !importClip(db_, clip, payload)) return false;
     }
-    return in.peek() == std::char_traits<char>::eof() && in.eof() && !in.bad() && prune(db_, 0) && edit.commit() &&
-           refresh();
+    NoteChanges files(favorites_);
+    if (in.peek() != std::char_traits<char>::eof() || !in.eof() || in.bad() || !prune(db_, 0) ||
+        !materializeNotes(files, false) || !edit.commit()) return false;
+    files.commit();
+    return refresh();
 }
 
 bool Store::saveShortcut(unsigned slot, uint64_t id) {
     if (!db_ || slot < 1 || slot > SlotCount) return false;
-    if (id == 0) {
+    Transaction edit(db_);
+    if (!edit) return false;
+    const auto previous = shortcut(slot);
+    if (!id) {
         Statement row(db_, "DELETE FROM shortcuts WHERE slot=?");
-        return row && row.bind(1, slot) && row.step() == SQLITE_DONE;
+        if (!row || !row.bind(1, slot) || row.step() != SQLITE_DONE) return false;
+    } else {
+        Statement row(db_, "INSERT OR REPLACE INTO shortcuts(slot,clip_id) VALUES(?,?)");
+        if (!row || !row.bind(1, slot) || !row.bind(2, static_cast<int64_t>(id)) ||
+            row.step() != SQLITE_DONE) return false;
     }
-    Statement row(db_, "INSERT OR REPLACE INTO shortcuts(slot,clip_id) VALUES(?,?)");
-    return row && row.bind(1, slot) && row.bind(2, static_cast<int64_t>(id)) && row.step() == SQLITE_DONE;
+    const bool released = previous && previous != id;
+    return (!released || prune(db_, 0)) && edit.commit() && (!released || refresh());
 }
 
 uint64_t Store::shortcut(unsigned slot) const {

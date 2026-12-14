@@ -37,6 +37,8 @@ struct ClipboardFormats {
     UINT rtf = RegisterClipboardFormatW(L"Rich Text Format");
     UINT png = RegisterClipboardFormatW(L"PNG");
     UINT own = RegisterClipboardFormatW(L"ClipNest.PersistentClipboard.1");
+    UINT excluded = RegisterClipboardFormatW(L"ExcludeClipboardContentFromMonitorProcessing");
+    UINT history = RegisterClipboardFormatW(L"CanIncludeInClipboardHistory");
     UINT dropEffect = RegisterClipboardFormatW(CFSTR_PREFERREDDROPEFFECT);
 };
 
@@ -44,6 +46,22 @@ const ClipboardFormats& formats()
 {
     static const ClipboardFormats registered;
     return registered;
+}
+
+// Windows clipboard privacy markers apply before reading any of the content,
+// including an explicit request to store the current clipboard in a slot.
+bool excludedFromHistory() {
+    const auto& fmt = formats();
+    if (!fmt.excluded || !fmt.history || IsClipboardFormatAvailable(fmt.excluded)) return true;
+    if (!IsClipboardFormatAvailable(fmt.history)) return false;
+    const auto handle = static_cast<HGLOBAL>(GetClipboardData(fmt.history));
+    if (!handle || GlobalSize(handle) < sizeof(DWORD)) return true;
+    const auto value = GlobalLock(handle);
+    if (!value) return true;
+    DWORD include = 0;
+    std::memcpy(&include, value, sizeof include);
+    GlobalUnlock(handle);
+    return include != 1;
 }
 
 UINT windowsFormat(Format format)
@@ -76,19 +94,20 @@ std::wstring readWide(const uint8_t* bytes, size_t count)
     return text;
 }
 
-std::wstring fileList(const std::vector<uint8_t>& bytes)
+std::wstring fileList(const uint8_t* bytes, size_t count)
 {
     DROPFILES header{};
-    if (bytes.size() < sizeof(header)) return {};
-    std::memcpy(&header, bytes.data(), sizeof(header));
+    if (count < sizeof(header)) return {};
+    std::memcpy(&header, bytes, sizeof(header));
     const size_t offset = header.pFiles;
-    if (offset < sizeof(header) || offset >= bytes.size()) return {};
+    if (offset < sizeof(header) || offset >= count) return {};
 
     std::wstring result;
     if (header.fWide) {
-        std::wstring names((bytes.size() - offset) / sizeof(wchar_t), L'\0');
+        if (offset % sizeof(wchar_t)) return {};
+        std::wstring names((count - offset) / sizeof(wchar_t), L'\0');
         if (names.empty()) return {};
-        std::memcpy(names.data(), bytes.data() + offset, names.size() * sizeof(wchar_t));
+        std::memcpy(names.data(), bytes + offset, names.size() * sizeof(wchar_t));
         auto cursor = names.cbegin();
         while (cursor != names.cend() && *cursor) {
             auto end = std::find(cursor, names.cend(), L'\0');
@@ -99,8 +118,8 @@ std::wstring fileList(const std::vector<uint8_t>& bytes)
         }
         if (cursor == names.cend()) return {};
     } else {
-        const auto* cursor = reinterpret_cast<const char*>(bytes.data() + offset);
-        const auto* limit = reinterpret_cast<const char*>(bytes.data() + bytes.size());
+        const auto* cursor = reinterpret_cast<const char*>(bytes + offset);
+        const auto* limit = reinterpret_cast<const char*>(bytes + count);
         while (cursor != limit && *cursor) {
             const auto* end = std::find(cursor, limit, '\0');
             if (end == limit) return {};
@@ -148,9 +167,8 @@ bool copyFormat(Payload& payload, Format format, size_t& available)
         if (end == part.bytes.begin() || end == part.bytes.end()) return false;
         part.bytes.erase(end + 1, part.bytes.end());
         size = part.bytes.size();
-    } else if (format == Format::Files && fileList(part.bytes).empty()) {
-        return false;
     }
+    if (!validClipboardPart(format, part.bytes.data(), part.bytes.size())) return false;
     payload.push_back(std::move(part));
     available -= size;
     return true;
@@ -235,7 +253,7 @@ std::wstring displayTitle(const Clip& clip)
 HGLOBAL makeGlobal(const void* bytes, size_t size)
 {
     if (!size) return nullptr;
-    const HGLOBAL result = GlobalAlloc(GMEM_MOVEABLE, size);
+    const HGLOBAL result = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, size);
     if (!result) return nullptr;
     void* target = GlobalLock(result);
     if (!target) {
@@ -295,7 +313,7 @@ HBITMAP previewBitmap(PreviewSize size, void** pixels)
     return CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, pixels, nullptr, 0);
 }
 
-HBITMAP dibPreview(const Part& part, int maxWidth, int maxHeight)
+HBITMAP dibPreview(const Part& part, int maxWidth, int maxHeight, ImageInfo* info, bool attachment = false)
 {
     BITMAPINFOHEADER header{};
     if (part.bytes.size() < sizeof(header)) return nullptr;
@@ -321,7 +339,10 @@ HBITMAP dibPreview(const Part& part, int maxWidth, int maxHeight)
     if (imageStart + stride * height > part.bytes.size()) return nullptr;
 
     const auto* source = reinterpret_cast<const BITMAPINFO*>(part.bytes.data());
-    const auto size = fitImage(width, height, maxWidth, maxHeight);
+    // Avoid the preview's 2048-pixel cap for common high-DPI screenshots.
+    // Limit the decoded bitmap to 64 MiB even for low-bit-depth source images.
+    const auto size = attachment && width * height <= 16u * 1024 * 1024 ?
+        PreviewSize{static_cast<int>(width), static_cast<int>(height)} : fitImage(width, height, maxWidth, maxHeight);
     const HDC target = CreateCompatibleDC(nullptr);
     if (!target) return nullptr;
     void* pixels = nullptr;
@@ -345,6 +366,7 @@ HBITMAP dibPreview(const Part& part, int maxWidth, int maxHeight)
         }
     }
     DeleteDC(target);
+    if (bitmap && info) *info = {static_cast<int>(width), static_cast<int>(height), part.bytes.size()};
     return bitmap;
 }
 
@@ -355,7 +377,7 @@ struct ReleaseInterface {
 template <typename T>
 using InterfacePtr = std::unique_ptr<T, ReleaseInterface>;
 
-HBITMAP pngPreview(const Part& part, int maxWidth, int maxHeight)
+HBITMAP pngPreview(const Part& part, int maxWidth, int maxHeight, ImageInfo* info)
 {
     IWICImagingFactory* factoryRaw = nullptr;
     if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
@@ -408,6 +430,7 @@ HBITMAP pngPreview(const Part& part, int maxWidth, int maxHeight)
         }
         pixel[3] = 255;
     }
+    if (info) *info = {static_cast<int>(width), static_cast<int>(height), part.bytes.size()};
     return bitmap;
 }
 
@@ -558,6 +581,53 @@ bool conflictingPasteKeys()
 
 }
 
+bool validClipboardPart(Format format, const uint8_t* bytes, size_t count) {
+    if (!bytes || !count || count > maxPayloadBytes) return false;
+    switch (format) {
+    case Format::Unicode: {
+        // Serialized payloads are not necessarily wchar_t-aligned.
+        if (count % sizeof(wchar_t)) return false;
+        bool low = false;
+        for (size_t offset = 0; offset < count; offset += sizeof(wchar_t)) {
+            wchar_t ch = 0;
+            std::memcpy(&ch, bytes + offset, sizeof ch);
+            if (!ch) return !low && offset + sizeof(ch) == count;
+            if (low != (IS_LOW_SURROGATE(ch) != 0)) return false;
+            low = IS_HIGH_SURROGATE(ch) != 0;
+        }
+        return false;
+    }
+    case Format::Html:
+    case Format::Rtf:
+        return count > 1 && bytes[count - 1] == 0 && !std::memchr(bytes, 0, count - 1);
+    case Format::Files:
+        return !fileList(bytes, count).empty();
+    case Format::Png: {
+        constexpr uint8_t png[] = {137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 'I', 'H', 'D', 'R'};
+        return count >= 33 && !std::memcmp(bytes, png, sizeof png);
+    }
+    case Format::Dib:
+    case Format::DibV5: {
+        BITMAPINFOHEADER header{};
+        if (count < sizeof header) return false;
+        std::memcpy(&header, bytes, sizeof header);
+        if (header.biSize < sizeof header || header.biSize >= count || header.biWidth <= 0 ||
+            header.biHeight == 0 || header.biPlanes != 1) return false;
+        const auto bpp = header.biBitCount;
+        if (header.biCompression != BI_RGB && header.biCompression != BI_BITFIELDS)
+            return header.biSizeImage > 0 && header.biSizeImage <= count - header.biSize;
+        if (bpp != 1 && bpp != 4 && bpp != 8 && bpp != 16 && bpp != 24 && bpp != 32) return false;
+        const uint64_t palette = header.biClrUsed ? header.biClrUsed : bpp <= 8 ? (1u << bpp) : 0u;
+        const uint64_t masks = header.biSize == sizeof header && header.biCompression == BI_BITFIELDS ? 12 : 0;
+        const uint64_t start = header.biSize + masks + palette * sizeof(RGBQUAD);
+        const auto rows = static_cast<uint64_t>(std::abs(static_cast<int64_t>(header.biHeight)));
+        const auto stride = (static_cast<uint64_t>(header.biWidth) * bpp + 31) / 32 * 4;
+        return start < count && rows <= (count - start) / stride;
+    }
+    }
+    return false;
+}
+
 CaptureResult readClipboard(HWND owner, Clip& clip, Payload& payload, bool includeOwned)
 {
     Payload result;
@@ -569,6 +639,7 @@ CaptureResult readClipboard(HWND owner, Clip& clip, Payload& payload, bool inclu
     {
         OpenClipboardScope lock(owner);
         if (!lock) return CaptureResult::Busy;
+        if (excludedFromHistory()) return CaptureResult::Excluded;
         if (!includeOwned && formats().own && IsClipboardFormatAvailable(formats().own))
             return CaptureResult::Ignored;
         source = GetClipboardOwner();
@@ -604,15 +675,19 @@ CaptureResult readClipboard(HWND owner, Clip& clip, Payload& payload, bool inclu
     return CaptureResult::Captured;
 }
 
-bool writeClipboard(HWND owner, const Payload& payload)
+bool writeClipboard(HWND owner, const Payload& payload, DWORD expectedSequence)
 {
     if (!owner || payload.empty() || payload.size() > 7) return false;
     std::array<GlobalPart, 7> prepared{};
+    std::array<bool, 7> seen{};
     size_t total = 0;
     size_t count = 0;
     for (const auto& part : payload) {
-        if (part.bytes.size() > maxPayloadBytes - total ||
+        const auto format = static_cast<size_t>(part.format);
+        if (format >= seen.size() || seen[format] || part.bytes.size() > maxPayloadBytes - total ||
+            !validClipboardPart(part.format, part.bytes.data(), part.bytes.size()) ||
             !prepared[count].prepare(windowsFormat(part.format), part.bytes.data(), part.bytes.size())) return false;
+        seen[format] = true;
         total += part.bytes.size();
         ++count;
     }
@@ -621,18 +696,19 @@ bool writeClipboard(HWND owner, const Payload& payload)
     GlobalPart dropEffect;
     const BYTE markerValue = 1;
     const DWORD copyEffect = DROPEFFECT_COPY;
-    marker.prepare(formats().own, &markerValue, sizeof(markerValue));
-    if (findPart(payload, Format::Files)) dropEffect.prepare(formats().dropEffect, &copyEffect, sizeof(copyEffect));
+    const bool files = findPart(payload, Format::Files) != nullptr;
+    if (!marker.prepare(formats().own, &markerValue, sizeof(markerValue)) ||
+        (files && !dropEffect.prepare(formats().dropEffect, &copyEffect, sizeof(copyEffect)))) return false;
 
     OpenClipboardScope lock(owner);
-    if (!lock || !EmptyClipboard()) return false;
+    if (!lock || (expectedSequence && GetClipboardSequenceNumber() != expectedSequence) || !EmptyClipboard())
+        return false;
     bool all = true;
     for (size_t index = 0; index < count; ++index) {
         if (!prepared[index].transfer()) all = false;
     }
-    dropEffect.transfer();
-    marker.transfer();
-    return all;
+    if (files && !dropEffect.transfer()) all = false;
+    return marker.transfer() && all;
 }
 
 Payload makeTextPayload(std::wstring_view text)
@@ -648,20 +724,28 @@ Payload makeTextPayload(std::wstring_view text)
 std::wstring plainText(const Payload& payload)
 {
     if (const Part* text = findPart(payload, Format::Unicode)) return readWide(text->bytes.data(), text->bytes.size());
-    if (const Part* files = findPart(payload, Format::Files)) return fileList(files->bytes);
+    if (const Part* files = findPart(payload, Format::Files)) return fileList(files->bytes.data(), files->bytes.size());
     return {};
 }
 
-HBITMAP makeImagePreview(const Payload& payload, int maxWidth, int maxHeight)
+HBITMAP makeDibAttachment(const Payload& payload)
 {
+    auto* part = findPart(payload, Format::DibV5);
+    if (!part) part = findPart(payload, Format::Dib);
+    return part ? dibPreview(*part, 2048, 2048, nullptr, true) : nullptr;
+}
+
+HBITMAP makeImagePreview(const Payload& payload, int maxWidth, int maxHeight, ImageInfo* info)
+{
+    if (info) *info = {};
     if (maxWidth < 1 || maxHeight < 1) return nullptr;
     if (const Part* png = findPart(payload, Format::Png)) {
-        if (HBITMAP preview = pngPreview(*png, maxWidth, maxHeight)) return preview;
+        if (HBITMAP preview = pngPreview(*png, maxWidth, maxHeight, info)) return preview;
     }
     if (const Part* dib = findPart(payload, Format::DibV5)) {
-        if (HBITMAP preview = dibPreview(*dib, maxWidth, maxHeight)) return preview;
+        if (HBITMAP preview = dibPreview(*dib, maxWidth, maxHeight, info)) return preview;
     }
-    if (const Part* dib = findPart(payload, Format::Dib)) return dibPreview(*dib, maxWidth, maxHeight);
+    if (const Part* dib = findPart(payload, Format::Dib)) return dibPreview(*dib, maxWidth, maxHeight, info);
     return nullptr;
 }
 
@@ -690,12 +774,11 @@ bool activatePasteTarget(HWND target)
     return false;
 }
 
-bool sendPaste()
+bool sendPaste(HWND target, DWORD sequence)
 {
-    const HWND foreground = GetForegroundWindow();
-    if (!foreground) return false;
-    for (int retry = 0; retry < 18 && conflictingPasteKeys(); ++retry) Sleep(10);
-    if (foreground != GetForegroundWindow() || conflictingPasteKeys()) return false;
+    // Never redirect a deferred paste after the user changed focus or copied something else.
+    if (!target || target != GetForegroundWindow() || conflictingPasteKeys() ||
+        !sequence || GetClipboardSequenceNumber() != sequence) return false;
 
     std::array<INPUT, 4> events{};
     UINT count = 0;

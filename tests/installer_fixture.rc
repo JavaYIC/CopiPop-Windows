@@ -1,0 +1,21 @@
+#include <windows.h>
+// Test-only version resources. No production version or executable is changed.
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION 0,0,TEST_BUILD,0
+PRODUCTVERSION 0,0,TEST_BUILD,0
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404b0"
+        BEGIN
+            VALUE "FileDescription", "CopiPop isolated update test"
+            VALUE "ProductName", "CopiPop"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0804, 1200
+    END
+END

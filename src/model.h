@@ -6,7 +6,10 @@
 
 namespace clipnest {
 
-enum class Kind : uint8_t { Text, Link, Image, Files, RichText, Email, Color };
+inline constexpr wchar_t manualSource[] = L"手动创建";
+
+// Persisted in SQLite and library backups. Append new values only.
+enum class Kind : uint8_t { Text, Link, Image, Files, RichText, Email, Color, Markdown };
 enum class Format : uint8_t { Unicode, Html, Rtf, Dib, DibV5, Png, Files };
 
 struct Part {

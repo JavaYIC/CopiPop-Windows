@@ -1,0 +1,804 @@
+#include "test_support.h"
+#include "../src/clipboard.h"
+#include <commctrl.h>
+#include <ole2.h>
+#include <shellapi.h>
+#include <shlobj.h>
+#include <algorithm>
+#include <ctime>
+#include <vector>
+
+// Use native Win32 controls. Substitute only OS input, menus and confirmation
+// decisions. No listener, tray icon, registered hotkeys or installer are started.
+namespace qa {
+static UINT choice = 0;
+static int confirmation = IDNO;
+static int dialogs = 0;
+static unsigned popupItems = 0;
+static bool ctrl = false;
+static SHORT keyState(int key) { return ctrl && key == VK_CONTROL ? static_cast<SHORT>(0x8000) : 0; }
+static int confirm(HWND, const wchar_t*, const wchar_t*, UINT) { ++dialogs; return confirmation; }
+static BOOL menu(HMENU handle, UINT, int, int, int, HWND, const RECT*) {
+    popupItems = GetMenuItemCount(handle);
+    return choice && GetMenuState(handle, choice, MF_BYCOMMAND) != static_cast<UINT>(-1) ?
+           static_cast<BOOL>(choice) : 0;
+}
+static bool noFocus(HWND) { return false; }
+static bool noKeys(HWND, DWORD) { return false; }
+}
+
+#define GetClipboardSequenceNumber() qa::sequence
+#define GetAsyncKeyState qa::keyState
+#define GetKeyState qa::keyState
+#define MessageBoxW qa::confirm
+#define TrackPopupMenu qa::menu
+#define activatePasteTarget qa::noFocus
+#define sendPaste qa::noKeys
+#include "../src/main.cpp"
+#undef sendPaste
+#undef activatePasteTarget
+#undef TrackPopupMenu
+#undef MessageBoxW
+#undef GetKeyState
+#undef GetAsyncKeyState
+#undef GetClipboardSequenceNumber
+
+namespace qa {
+static void pump() {
+    MSG msg{};
+    while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+}
+
+static std::wstring nameOf(HWND child) {
+    Microsoft::WRL::ComPtr<IAccessible> object;
+    CHECK(SUCCEEDED(AccessibleObjectFromWindow(child, static_cast<DWORD>(OBJID_CLIENT), IID_PPV_ARGS(&object))));
+    VARIANT id{};
+    id.vt = VT_I4;
+    id.lVal = CHILDID_SELF;
+    BSTR name = nullptr;
+    CHECK(SUCCEEDED(object->get_accName(id, &name)));
+    std::wstring result = name ? name : L"";
+    SysFreeString(name);
+    return result;
+}
+
+// Exercise the actual nested dialog message loop. Never throw through a WndProc.
+struct ModalTest {
+    HWND owner;
+    const std::function<void(HWND)>& visit;
+    std::exception_ptr failure{};
+    UINT_PTR timer = 0;
+    bool visited = false;
+    int ticks = 0;
+};
+static ModalTest* modal = nullptr;
+
+static void CALLBACK visitDialog(HWND, UINT, UINT_PTR timer, DWORD) {
+    if (!modal || modal->timer != timer) return;
+    auto& state = *modal;
+    auto target = GetActiveWindow();
+    if (!target || target == state.owner || GetWindow(target, GW_OWNER) != state.owner)
+        target = GetWindow(state.owner, GW_ENABLEDPOPUP);
+    if (!target || target == state.owner || !IsWindowVisible(target)) {
+        if (++state.ticks < 200) return;
+        state.failure = std::make_exception_ptr(std::runtime_error("dialog timeout"));
+        PostQuitMessage(2);
+        return;
+    }
+    try {
+        CHECK(!state.visited);
+        state.visited = true;
+        state.visit(target);
+    } catch (...) {
+        state.failure = std::current_exception();
+        if (!EndDialog(target, IDCANCEL) && IsWindow(target)) DestroyWindow(target);
+    }
+}
+
+static void exerciseDialog(HWND owner, const std::function<void()>& open,
+                           const std::function<void(HWND)>& visit) {
+    ModalTest state{owner, visit};
+    state.timer = SetTimer(nullptr, 0, 20, visitDialog);
+    CHECK(state.timer != 0);
+    auto previous = std::exchange(modal, &state);
+    open();
+    modal = previous;
+    KillTimer(nullptr, state.timer);
+    if (state.failure) std::rethrow_exception(state.failure);
+    CHECK(state.visited);
+    CHECK(!IsWindow(owner) || IsWindowEnabled(owner));
+}
+
+static void input(HWND field, const wchar_t* text) {
+    SendMessageW(field, EM_SETSEL, 0, -1);
+    SendMessageW(field, EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(text));
+}
+
+static RECT relativeBox(HWND parent, HWND child) {
+    RECT rect{};
+    GetWindowRect(child, &rect);
+    MapWindowPoints(nullptr, parent, reinterpret_cast<POINT*>(&rect), 2);
+    return rect;
+}
+
+static void checkBounds(HWND parent) {
+    RECT area{};
+    GetClientRect(parent, &area);
+    for (auto child = GetWindow(parent, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
+        if (!IsWindowVisible(child)) continue;
+        auto r = relativeBox(parent, child);
+        if (r.left < 0 || r.top < 0 || r.right > area.right || r.bottom > area.bottom || IsRectEmpty(&r)) {
+            std::fprintf(stderr, "control %d: (%ld,%ld,%ld,%ld) outside %ld x %ld\n", GetDlgCtrlID(child),
+                         r.left, r.top, r.right, r.bottom, area.right, area.bottom);
+            CHECK(false);
+        }
+        for (auto other = GetWindow(child, GW_HWNDNEXT); other; other = GetWindow(other, GW_HWNDNEXT)) {
+            if (!IsWindowVisible(other)) continue;
+            const auto bounds = relativeBox(parent, other);
+            RECT overlap{};
+            if (IntersectRect(&overlap, &r, &bounds)) {
+                std::fprintf(stderr, "overlap: control %d and %d, region (%ld,%ld,%ld,%ld)\n",
+                             GetDlgCtrlID(child), GetDlgCtrlID(other),
+                             overlap.left, overlap.top, overlap.right, overlap.bottom);
+                CHECK(false);
+            }
+        }
+        const POINT center{(r.left + r.right) / 2, (r.top + r.bottom) / 2};
+        CHECK(ChildWindowFromPointEx(parent, center, CWP_SKIPINVISIBLE) == child);
+    }
+}
+
+// Print only our test window, including its native edit and tree controls.
+static void snapshot(HWND window, const fs::path& folder, const wchar_t* name) {
+    if (folder.empty() || !name) return;
+    RECT area{};
+    GetClientRect(window, &area);
+    HDC dc = CreateCompatibleDC(nullptr);
+    BITMAPINFO info{};
+    auto& header = info.bmiHeader;
+    header.biSize = sizeof header;
+    header.biWidth = area.right;
+    header.biHeight = -area.bottom;
+    header.biPlanes = 1;
+    header.biBitCount = 32;
+    header.biSizeImage = area.right * area.bottom * 4;
+    void* bits = nullptr;
+    auto bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+    CHECK(bitmap && bits);
+    const auto old = SelectObject(dc, bitmap);
+    SendMessageW(window, WM_PRINTCLIENT, reinterpret_cast<WPARAM>(dc), PRF_CLIENT | PRF_ERASEBKGND);
+    for (auto child = GetWindow(window, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
+        if (!IsWindowVisible(child)) continue;
+        auto box = relativeBox(window, child);
+        const int saved = SaveDC(dc);
+        IntersectClipRect(dc, box.left, box.top, box.right, box.bottom);
+        SetViewportOrgEx(dc, box.left, box.top, nullptr);
+        SendMessageW(child, WM_PRINT, reinterpret_cast<WPARAM>(dc), PRF_CLIENT | PRF_ERASEBKGND | PRF_NONCLIENT);
+        RestoreDC(dc, saved);
+    }
+    GdiFlush();
+    BITMAPFILEHEADER file{};
+    file.bfType = 0x4D42;
+    file.bfOffBits = sizeof(file) + sizeof(header);
+    file.bfSize = file.bfOffBits + header.biSizeImage;
+    std::ofstream out(folder / (std::wstring(name) + L".bmp"), std::ios::binary);
+    out.write(reinterpret_cast<const char*>(&file), sizeof file);
+    out.write(reinterpret_cast<const char*>(&header), sizeof header);
+    out.write(static_cast<const char*>(bits), header.biSizeImage);
+    out.close();
+    SelectObject(dc, old);
+    DeleteObject(bitmap);
+    DeleteDC(dc);
+    CHECK(out.good());
+}
+
+static clipnest::Payload picture(const fs::path& snapshots) {
+    using namespace clipnest;
+    if (!snapshots.empty() && fs::exists(snapshots / L"fixture.png")) {
+        const auto file = readFile(snapshots / L"fixture.png");
+        return {{Format::Png, {file.begin(), file.end()}}};
+    }
+    BITMAPINFOHEADER h{};
+    h.biSize = sizeof(h);
+    h.biWidth = 640;
+    h.biHeight = 360;
+    h.biPlanes = 1;
+    h.biBitCount = 32;
+    std::vector<uint8_t> dib(sizeof h + h.biWidth * h.biHeight * 4, 210);
+    std::memcpy(dib.data(), &h, sizeof h);
+    return {{Format::Dib, std::move(dib)}};
+}
+}
+
+namespace clipnest {
+namespace {
+struct AppTests {
+    App& app;
+    const std::filesystem::path& shots;
+    HWND window;
+    void command(int id) { SendMessageW(window, WM_COMMAND, id, 0); }
+
+    void seed() {
+        const auto now = std::time(nullptr);
+        auto add = [&](int index, Kind kind, const wchar_t* title, const wchar_t* source,
+                       const wchar_t* text, const wchar_t* group = nullptr, const wchar_t* keyword = L"") {
+            Clip clip;
+            clip.title = title;
+            clip.source = source;
+            clip.text = text;
+            clip.kind = kind;
+            clip.copied = now - index * 245;
+            clip.pinned = group != nullptr;
+            if (group) clip.group = group;
+            clip.keyword = keyword;
+            auto data = kind == Kind::Image ? qa::picture(shots) : makeTextPayload(text);
+            if (kind == Kind::RichText) data.push_back({Format::Rtf,{'{','\\','r','t','f','1','}',0}});
+            CHECK(app.store_.add(clip, std::move(data)));
+        };
+        add(1, Kind::Image, L"镰仓 · 海边电车.png", L"msedge.exe", L"", L"旅行\\镰仓");
+        add(2, Kind::Markdown, L"镰仓一日散步指南", L"Markdown",
+            L"# 沿着江之电，去看海\n\n从镰仓站出发，先到长谷散步，再去七里滨看日落。\n\n"
+            L"## 路线\n\n- 长谷寺 · 早晨的庭院\n- 极乐寺 · 沿海小站\n- 七里滨 · 海边咖啡馆\n\n"
+            L"**随身物品**\n\n- [x] 交通卡\n- [ ] 相机和备用电池", L"旅行\\镰仓");
+        add(3, Kind::Link, L"江之电 · 路线与时刻表", L"msedge.exe", L"https://example.org/enoden", L"旅行");
+        add(4, Kind::Text, L"周五设计评审", L"notepad.exe", L"下午三点，小会议室。\n带上新版原型和配色方案。", L"工作", L"pm");
+        add(5, Kind::Color, L"夏日海岸配色", L"Figma.exe", L"#2C6475");
+        add(6, Kind::RichText, L"来访确认邮件", L"WINWORD.EXE", L"已收到。谢谢你的来信！", L"工作\\常用回复");
+        add(7, Kind::Text, L"周末采购清单", L"notepad.exe", L"气泡水、橙子和新鲜薄荷。", L"");
+        add(8, Kind::Email, L"hello@example.org", L"msedge.exe", L"hello@example.org");
+        add(9, Kind::Text, L"测试长标题与英文排版 · A sufficiently long mixed title 🌿", L"Code.exe",
+            L"示例内容", L"工作\\常用回复");
+        add(10, Kind::Text, L"日期模板", manualSource, L"{{date}} {{time}}", nullptr, L"dm");
+        CHECK(app.syncNotes(true));
+        app.rebuildCollections();
+        app.rebuildList(1);
+    }
+
+    void view(const wchar_t* name, int width = 1040, int height = 616, int dpi = 96) {
+        app.dpi_ = dpi;
+        app.fonts();
+        for (int i = 0; i < 2; ++i) {
+            RECT client{}, frame{};
+            GetClientRect(window, &client);
+            GetWindowRect(window, &frame);
+            SetWindowPos(window, nullptr, 0, 0, app.u(width) + frame.right - frame.left - client.right,
+                app.u(height) + frame.bottom - frame.top - client.bottom, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE);
+        }
+        app.layout();
+        app.preview();
+        UpdateWindow(window);
+        qa::pump();
+        qa::checkBounds(window);
+        RECT bounds{};
+        GetClientRect(window, &bounds);
+        if (bounds.right != app.u(width) || bounds.bottom != app.u(height))
+            std::fprintf(stderr, "DPI=%d wanted %d x %d actual %ld x %ld\n",
+                         dpi, app.u(width), app.u(height), bounds.right, bounds.bottom);
+        CHECK(bounds.right == app.u(width) && bounds.bottom == app.u(height));
+        const auto hit = [&](int x, int y) {
+            POINT pt{x,y};
+            ClientToScreen(window, &pt);
+            return SendMessageW(window, WM_NCHITTEST, 0, MAKELPARAM(pt.x, pt.y));
+        };
+        CHECK(hit(app.u(2), app.u(3)) == HTTOPLEFT && hit(bounds.right - app.u(2), app.u(3)) == HTTOPRIGHT);
+        CHECK(hit(app.u(200), app.u(3)) == HTTOP && hit(app.u(144), app.u(16)) == HTCAPTION);
+        if (!app.expanded_) CHECK(hit(app.u(120), app.u(92)) == HTCLIENT);
+        if (!shots.empty() && name) {
+            for (int i = 0; i < 15; ++i) { qa::pump(); Sleep(5); }
+            app.thumbnails_.collect();
+            qa::snapshot(window, shots, name);
+        }
+    }
+
+    bool key(WPARAM code, bool control = false) {
+        MSG msg{};
+        msg.hwnd = GetFocus();
+        msg.message = WM_KEYDOWN;
+        msg.wParam = code;
+        qa::ctrl = control;
+        const bool result = app.handleInput(msg);
+        qa::ctrl = false;
+        return result;
+    }
+
+    void interactionChecks() {
+        const auto first = app.find(4)->text;
+        SetFocus(app.history_);
+        MSG tab{app.history_, WM_KEYDOWN, VK_TAB};
+        CHECK(IsDialogMessageW(window, &tab) && GetFocus() == app.favorites_);
+        CHECK(key(VK_RETURN) && app.favoritesOnly_);
+        SetFocus(app.history_);
+        CHECK(key(VK_RETURN) && !app.favoritesOnly_);
+        SetFocus(app.findButton_);
+        CHECK(key(VK_RETURN) && app.searching_ && GetFocus() == app.search_);
+        CHECK(key(VK_ESCAPE) && !app.searching_);
+        SetFocus(app.list_);
+        CHECK(key('F', true) && GetFocus() == app.search_);
+        SetWindowTextW(app.search_, L"PM 记事本");
+        CHECK(app.current() == 4 && app.visible_.size() == 1);
+        CHECK(IsWindowVisible(app.clearSearch_));
+        CHECK(key('A', true) && HIWORD(SendMessageW(app.search_, EM_GETSEL, 0, 0)) == 6);
+        CHECK(key(VK_DOWN) && GetFocus() == app.list_);
+        CHECK(key('C', true) && qa::copiedText() == first);
+        const auto dialogs = qa::dialogs;
+        CHECK(key(VK_DELETE) && app.find(4) && qa::dialogs == dialogs + 1);
+        command(closeSearchId);
+        CHECK(app.visible_.size() == 10 && !IsWindowVisible(app.clearSearch_));
+        qa::seedClipboard(L"untouched");
+        command(typeFilterId + 3);
+        app.openSearch();
+        SetWindowTextW(app.search_, L"pm");
+        CHECK(app.visible_.empty());
+        CHECK(key(VK_RETURN) && qa::copiedText() == L"untouched");
+        command(emptyActionId);
+        CHECK(app.visible_.size() == 10 && app.activeFilters_.empty() && !app.hasQuery_);
+        CHECK(!IsWindowVisible(app.filterSummary_));
+        app.openSearch();
+        SetWindowTextW(app.search_, L"PM");
+        CHECK(key(VK_RETURN) && qa::copiedText() == first);
+        CHECK(key(VK_ESCAPE) && !app.hasQuery_ && GetFocus() == app.list_);
+        app.openSearch();
+        SetWindowTextW(app.search_, L"dm");
+        CHECK(key(VK_RETURN) && qa::copiedText().find(L"{{") == std::wstring::npos && qa::copiedText() != first);
+        command(closeSearchId);
+        qa::choice = typeFilterId + 1;
+        command(filtersId);
+        CHECK(qa::popupItems >= 5 && app.typeFilter_ == 1);
+        CHECK(app.visible_.size() == 4 && IsWindowVisible(app.filterSummary_));
+        qa::choice = timeFilterId + 2;
+        command(filtersId);
+        CHECK(app.timeFilter_ == 2);
+        command(searchMenuId);
+        SetWindowTextW(app.search_, L"记事本");
+        CHECK(app.visible_.size() == 2);
+        app.status(L"");
+        view(L"filters");
+        command(filterSummaryId);
+        CHECK(app.activeFilters_.empty() && app.hasQuery_);
+        command(closeSearchId);
+        qa::choice = oldestId;
+        command(moreId);
+        CHECK(app.visible_.front().id == 10);
+        qa::choice = titleSortId;
+        command(filtersId);
+        CHECK(app.sort_ == titleSortId && app.visible_.size() == 10);
+        command(newestId);
+        CHECK(app.visible_.front().id == 1);
+        qa::choice = 0;
+        app.rebuildList(4);
+        SendMessageW(app.body_, EM_SETSEL, 1, 4);
+        view(nullptr, 960, 540);
+        CHECK(SendMessageW(app.body_, EM_GETSEL, 0, 0) == MAKELONG(1, 4));
+        command(expandId);
+        CHECK(app.expanded_ && IsWindowVisible(app.body_) && !IsWindowVisible(app.list_));
+        view(L"expanded");
+        CHECK(key(VK_ESCAPE) && !app.expanded_);
+        SetFocus(app.list_);
+        CHECK(key('A', true) && app.selectedIds().size() == 10 && app.multiple_);
+        app.doCommand(joinId);
+        CHECK(app.feedbackProblem_ && IsWindowVisible(app.feedback_));
+        view(L"feedback", 665, 434);
+        SendMessageW(app.list_, LB_SETSEL, FALSE, -1);
+        app.preview();
+        CHECK(app.current() == 0 && !IsWindowVisible(app.paste_));
+        command(emptyActionId);
+        CHECK(app.current() == 1 && IsWindowVisible(app.paste_));
+        auto bitmap = app.image_;
+        CHECK(bitmap);
+        view(nullptr, 884, 505);
+        CHECK(app.image_ == bitmap);
+        app.rebuildList(6);
+        Payload data;
+        CHECK(app.payloadFor(6, false, data) && data.size() == 2);
+        CHECK(app.payloadFor(6, true, data) && data.size() == 1);
+        command(plainId);
+        CHECK(qa::copiedText() == app.find(6)->text);
+        qa::choice = bindId + 3;
+        app.actions(app.list_, true);
+        CHECK(app.store_.shortcut(3) == 6);
+        qa::seedClipboard(L"old");
+        app.pasteSlot(3);
+        CHECK(qa::copiedText() == app.find(6)->text);
+        command(unbindId + 3);
+        CHECK(!app.store_.shortcut(3));
+        qa::choice = helpId;
+        command(moreId);
+        CHECK(qa::dialogs == dialogs + 2 && !app.busy_);
+        qa::choice = 0;
+        app.rebuildList(5);
+        CHECK(!app.find(5)->pinned);
+        command(pinId);
+        CHECK(app.find(5)->pinned && std::filesystem::exists(app.store_.favoriteFile(5)));
+        command(pinId);
+        CHECK(!app.find(5)->pinned && app.store_.favoriteFile(5).empty());
+        app.status(L"");
+        app.rebuildList(3);
+        SendMessageW(app.list_, LB_SETSEL, TRUE, 3);
+        app.preview();
+        CHECK(app.multiple_ && app.selectedIds().size() == 2);
+        view(L"multiple");
+        view(nullptr, 665, 434, 144);
+        view(nullptr);
+        command(pasteId);
+        CHECK(qa::copiedText() == app.find(3)->text + L"\r\n" + first);
+        CHECK(IsWindowVisible(app.queueButton_) && !IsWindowVisible(app.copy_));
+        SendMessageW(app.queueButton_, BM_CLICK, 0, 0);
+        CHECK(app.queue_.size() == 2 && app.queuePosition_ == 0);
+        qa::clipboardBusy = true;
+        app.pasteQueue();
+        CHECK(app.queuePosition_ == 0 && app.feedbackProblem_);
+        qa::clipboardBusy = false;
+        app.previous_ = window; // valid HWND in our private desktop, OS input remains disabled
+        app.pasteQueue();
+        CHECK(app.pending_ && app.pending_->queued == 3);
+        qa::seedClipboard(L"newer");
+        app.finishPaste();
+        CHECK(!app.pending_ && !app.queuePosition_ && qa::copiedText() == L"newer");
+        app.pasteQueue();
+        qa::ctrl = true;
+        app.finishPaste();
+        CHECK(app.pending_ && !app.queuePosition_);
+        qa::ctrl = false;
+        app.finishPaste();
+        CHECK(!app.pending_ && app.queuePosition_ == 1 && qa::copiedText() == app.find(3)->text);
+        app.pasteQueue();
+        app.busy_ = true;
+        app.finishPaste();
+        app.busy_ = false;
+        CHECK(!app.pending_ && app.queuePosition_ == 1);
+        app.previous_ = nullptr;
+        app.pasteQueue();
+        CHECK(app.queuePosition_ == 2 && qa::copiedText() == first);
+        app.pasteQueue();
+        CHECK(app.queuePosition_ == 2 && qa::copiedText() == first);
+        app.status(L"");
+        app.rebuildList(4);
+        command(favoritesId);
+        app.rebuildList(4);
+        SendMessageW(window, WM_COMMAND, MAKEWPARAM(listId, LBN_DBLCLK), reinterpret_cast<LPARAM>(app.list_));
+        CHECK(!IsWindowVisible(window) && qa::copiedText() == first);
+        ShowWindow(window, SW_SHOW);
+        command(historyId);
+        app.rebuildList(3);
+        SendMessageW(window, WM_COMMAND, MAKEWPARAM(listId, LBN_DBLCLK), reinterpret_cast<LPARAM>(app.list_));
+        CHECK(IsWindowVisible(window) && qa::copiedText() == app.find(3)->text);
+        app.status(L"");
+    }
+
+    void groupChecks() {
+        command(favoritesId);
+        const auto tree = app.tree_.window;
+        const auto all = TreeView_GetRoot(tree);
+        CHECK(all && app.tree_.row(all)->count == 7);
+        auto unassigned = TreeView_GetNextSibling(tree, all);
+        CHECK(TreeView_SelectItem(tree, unassigned));
+        CHECK(app.rootOnly_ && app.visible_.size() == 1 && app.current() == 7);
+        command(toggleGroupsId);
+        CHECK(!app.activeFilters_.empty() && !IsWindowVisible(tree));
+        command(filterSummaryId);
+        CHECK(!app.rootOnly_ && app.visible_.size() == 7);
+        command(toggleGroupsId);
+        CHECK(IsWindowVisible(tree));
+        const auto group = [&](int id, const wchar_t* name) {
+            qa::exerciseDialog(window, [&] { command(id); }, [&](HWND form) {
+                const auto field = GetDlgItem(form, 303);
+                CHECK(field && qa::nameOf(field) == L"分组名称");
+                qa::input(field, L"assets");
+                SendDlgItemMessageW(form, IDOK, BM_CLICK, 0, 0);
+                CHECK(IsWindow(form) && !controlText(GetDlgItem(form, 304)).empty());
+                qa::input(field, name);
+                CHECK(controlText(GetDlgItem(form, 304)).empty());
+                qa::checkBounds(form);
+                if (id == childGroupId) {
+                    qa::snapshot(form, shots, L"group");
+                    MSG enter{field, WM_KEYDOWN, VK_RETURN};
+                    CHECK(IsDialogMessageW(form, &enter));
+                } else SendDlgItemMessageW(form, IDOK, BM_CLICK, 0, 0);
+            });
+        };
+        group(createGroupId, L"学习");
+        CHECK(app.folder_ == L"学习" && app.visible_.empty());
+        group(childGroupId, L"笔记");
+        CHECK(app.folder_ == L"学习\\笔记");
+        group(renameGroupId, L"摘录");
+        CHECK(app.folder_ == L"学习\\摘录");
+        auto sel = TreeView_GetSelection(tree);
+        CHECK(sel && app.tree_.row(sel)->key == app.folder_);
+        CHECK(app.tree_.row(TreeView_GetParent(tree, sel))->key == L"学习");
+        command(deleteGroupId); // confirmation defaults to "no"
+        CHECK(app.folder_ == L"学习\\摘录" && std::filesystem::exists(app.store_.favoritesFolder() / app.folder_));
+        CHECK(TreeView_SelectItem(tree, TreeView_GetRoot(tree)));
+        app.rebuildList(7);
+        const auto drag = [&](HTREEITEM target, bool cancel) {
+            RECT source{}, dest{};
+            const auto index = SendMessageW(app.list_, LB_GETCARETINDEX, 0, 0);
+            CHECK(SendMessageW(app.list_, LB_GETITEMRECT, index, reinterpret_cast<LPARAM>(&source)) != LB_ERR);
+            TreeView_EnsureVisible(tree, target);
+            CHECK(TreeView_GetItemRect(tree, target, &dest, TRUE));
+            POINT pt{dest.left + 4, (dest.top + dest.bottom) / 2};
+            MapWindowPoints(tree, window, &pt, 1);
+            SendMessageW(app.list_, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(12, source.top + 5));
+            CHECK(app.groupDrag_ && !app.groupDrag_->active);
+            SendMessageW(window, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(pt.x, pt.y));
+            CHECK(app.groupDrag_ && app.groupDrag_->active && app.groupDrag_->hover == target);
+            if (cancel) CHECK(key(VK_ESCAPE));
+            else SendMessageW(window, WM_LBUTTONUP, 0, MAKELPARAM(pt.x, pt.y));
+            CHECK(!app.groupDrag_ && GetCapture() != window);
+        };
+        drag(sel, true);
+        CHECK(app.find(7) && app.find(7)->group.empty());
+        drag(sel, false);
+        CHECK(app.find(7)->group == L"学习\\摘录" && app.current() == 7);
+        drag(TreeView_GetNextSibling(tree, TreeView_GetRoot(tree)), false);
+        CHECK(app.find(7)->group.empty() && app.rootOnly_);
+        command(historyId);
+    }
+
+    void editorChecks() {
+        const auto originalSize = app.store_.items().size();
+        command(typeFilterId + 3);
+        SetWindowTextW(app.search_, L"不匹配");
+        CHECK(app.visible_.empty());
+        qa::exerciseDialog(window, [&] { command(newMarkdownId); }, [&](HWND form) {
+            const auto field = [&](int id) { return GetDlgItem(form, id); };
+            const auto click = [&](int id) { SendMessageW(field(id), BM_CLICK, 0, 0); };
+            CHECK(field(104) && field(107) && IsWindowVisible(field(108)));
+            CHECK(qa::nameOf(field(104)) == L"正文");
+            CHECK(qa::nameOf(field(101)) == L"分组");
+            CHECK(GetFocus() == field(104));
+            click(IDOK);
+            CHECK(IsWindow(form) && controlText(field(112)).find(L"正文") != std::wstring::npos);
+            qa::input(field(100), L"旅行备忘");
+            qa::input(field(101), L"../外部");
+            qa::input(field(102), L"海边 步行");
+            qa::input(field(103), L"walk");
+            qa::input(field(104), L"# 周末散步\r\n\r\n在海边等日落。");
+            click(IDOK);
+            CHECK(IsWindow(form) && GetFocus() == field(101));
+            CHECK(controlText(field(112)).find(L"分组") != std::wstring::npos);
+            qa::input(field(101), L"旅行/镰仓");
+            auto body = field(104);
+            SendMessageW(body, EM_SETSEL, 2, 6);
+            click(108);
+            CHECK(controlText(body).find(L"**周末散步**") != std::wstring::npos);
+            qa::checkBounds(form);
+            qa::snapshot(form, shots, L"editor");
+            click(107);
+            CHECK(!IsWindowVisible(body) && !IsWindowVisible(field(109)) && IsWindowVisible(field(107)));
+            qa::checkBounds(form);
+            const auto rich = GetFocus();
+            CHECK(rich && rich != body && IsWindowVisible(rich));
+            CHECK(controlText(rich).find(L"周末散步") != std::wstring::npos);
+            CHECK(controlText(rich).find(L"**") == std::wstring::npos);
+            RedrawWindow(form, nullptr, nullptr, RDW_UPDATENOW | RDW_INVALIDATE | RDW_ALLCHILDREN);
+            qa::snapshot(form, shots, L"editor-preview");
+            click(107);
+            CHECK(IsWindowVisible(body) && GetFocus() == body);
+            SetWindowPos(form, nullptr, 0, 0, 518, 425, SWP_NOZORDER | SWP_NOMOVE);
+            qa::checkBounds(form);
+            qa::snapshot(form, shots, L"editor-compact");
+            click(IDOK);
+        });
+        CHECK(app.store_.items().size() == originalSize + 1);
+        const auto id = app.current();
+        const auto* saved = app.find(id);
+        CHECK(saved && saved->title == L"旅行备忘" && saved->kind == Kind::Markdown && saved->keyword == L"walk");
+        CHECK(saved->group == L"旅行\\镰仓" && saved->pinned && saved->text.find(L"**周末散步**") != saved->text.npos);
+        const auto note = app.store_.favoriteFile(id);
+        const auto old = qa::readFile(note);
+        qa::exerciseDialog(window, [&] { command(editId); }, [&](HWND form) {
+            auto body = GetDlgItem(form, 104);
+            qa::input(body, L"第二次修改");
+            qa::writeFile(note, "external change");
+            SendDlgItemMessageW(form, IDOK, BM_CLICK, 0, 0);
+            CHECK(IsWindow(form) && controlText(body) == L"第二次修改");
+            CHECK(controlText(GetDlgItem(form, 112)).find(L"草稿") != std::wstring::npos);
+            CHECK(controlText(GetDlgItem(form, 102)) == L"海边 步行");
+            CHECK(qa::readFile(note) == "external change");
+            qa::snapshot(form, shots, L"conflict");
+            qa::writeFile(note, old);
+            SendDlgItemMessageW(form, IDOK, BM_CLICK, 0, 0);
+        });
+        CHECK(app.find(id) && app.find(id)->text == L"第二次修改");
+        qa::exerciseDialog(window, [&] { command(editId); }, [&](HWND form) {
+            qa::input(GetDlgItem(form, 104), L"未保存的草稿");
+            auto close = [&] { SendMessageW(form, WM_CLOSE, 0, 0); };
+            qa::exerciseDialog(form, close, [&](HWND prompt) {
+                CHECK(GetDlgItem(prompt, IDNO));
+                SendMessageW(prompt, WM_COMMAND, IDCANCEL, 0);
+            });
+            CHECK(IsWindow(form));
+            qa::exerciseDialog(form, close, [&](HWND prompt) { SendMessageW(prompt, WM_COMMAND, IDNO, 0); });
+            CHECK(!IsWindow(form));
+        });
+        CHECK(app.find(id) && app.find(id)->text == L"第二次修改");
+        qa::confirmation = IDYES;
+        command(eraseId);
+        qa::confirmation = IDNO;
+        CHECK(!app.find(id) && !std::filesystem::exists(note));
+        CHECK(app.store_.items().size() == originalSize);
+    }
+
+    void markdownChecks() {
+        const auto preview = app.markdown_;
+        CHECK(preview && app.current() == 2);
+        const std::wstring table = L"| 快捷键 | 操作 |\n|:---|:---|\n"
+            L"| `Ctrl+F` | **查找** |\n| `Ctrl+E` | 编辑笔记 |\n\n"
+            L"正文中保留 {括号} 和 `\\rtf1`。";
+        CHECK(renderMarkdown(preview, table, L"\n标签  笔记"));
+        const auto text = controlText(preview);
+        for (const auto word : {L"快捷键", L"Ctrl+F", L"查找", L"编辑笔记", L"{括号}", L"\\rtf1", L"标签"})
+            CHECK(text.find(word) != std::wstring::npos);
+        CHECK(text.find(L"**") == std::wstring::npos);
+        if (!shots.empty()) qa::snapshot(window, shots, L"table");
+        std::wstring longText(65535, L'甲');
+        longText += L"🌿文字";
+        CHECK(renderMarkdown(preview, longText, L""));
+        const auto limited = controlText(preview);
+        CHECK(limited.find(L"65,536") != std::wstring::npos);
+        CHECK(limited.find(L"文字") == std::wstring::npos);
+        CHECK(std::none_of(limited.begin(), limited.end(), [](wchar_t c) { return IS_HIGH_SURROGATE(c); }));
+        const auto tableStart = [](int columns) {
+            std::wstring header = L"|", format = L"|";
+            for (int i = 0; i < columns; ++i) { header += L"h|"; format += L"---|"; }
+            return header + L"\n" + format + L"\n";
+        };
+        CHECK(!renderMarkdown(preview, tableStart(64) + L"| 1 |\n", L""));
+        auto sparse = tableStart(48);
+        for (int i = 0; i < 950; ++i) sparse += L"| |\n";
+        // MD4C treats disproportionately sparse tables as paragraphs.
+        CHECK(renderMarkdown(preview, sparse, L""));
+        CHECK(controlText(preview).find(L"|h|h|") != std::wstring::npos);
+        auto dense = tableStart(48);
+        for (int i = 0; i < 420; ++i) dense += std::wstring(49, L'|') + L"\n";
+        CHECK(!renderMarkdown(preview, dense, L""));
+        app.lastPreviewId_ = 0;
+        app.preview();
+        CHECK(app.rendered_ && controlText(preview).find(L"沿着江之电") != std::wstring::npos);
+    }
+
+    void lifecycleChecks() {
+        command(historyId);
+        app.rebuildList(1);
+        CHECK(app.image_);
+        SendMessageW(window, WM_CLOSE, 0, 0);
+        CHECK(!IsWindowVisible(window) && !app.image_ && app.historyViewport_.buffer == nullptr);
+        ShowWindow(window, SW_SHOW);
+        CHECK(app.image_ && IsWindowVisible(window));
+
+        app.updateTask_ = UpdateTask::Check;
+        app.updateWork_->release = UpdateRelease{L"1.1.0", {}, {}, 0};
+        app.handleUpdateResult();
+        CHECK(app.updateTask_ == UpdateTask::Idle && IsWindowVisible(app.upgrade_));
+        view(nullptr, 665, 434);
+        command(expandId);
+        view(nullptr, 665, 434);
+        command(expandId);
+        app.updateTask_ = UpdateTask::Download;
+        app.busy_ = true;
+        app.handleUpdateResult();
+        CHECK(app.updateTask_ == UpdateTask::Download);
+        app.busy_ = false;
+        app.handleUpdateResult();
+        CHECK(app.updateTask_ == UpdateTask::Idle && IsWindowEnabled(app.upgrade_) && app.feedbackProblem_);
+        app.updateTask_ = UpdateTask::Check;
+        app.handleUpdateResult();
+        CHECK(!IsWindowVisible(app.upgrade_));
+        app.status(L"");
+        view(nullptr);
+
+        auto size = app.store_.items().size();
+        qa::seedClipboard(L"new visible capture");
+        app.busy_ = true;
+        app.capture();
+        CHECK(app.contentDirty_ && app.store_.items().size() == size + 1 && app.visible_.size() == size);
+        app.busy_ = false;
+        SendMessageW(window, WM_TIMER, notesTimer, 0);
+        CHECK(!app.contentDirty_ && app.visible_.size() == size + 1);
+        const auto captured = app.visible_.front().id;
+        CHECK(app.find(captured) && app.find(captured)->text == L"new visible capture");
+        app.bindCurrent(9);
+        CHECK(app.store_.shortcut(9) == captured && app.visible_.size() == size + 1);
+        command(unbindId + 9);
+        CHECK(app.store_.erase(captured));
+        app.rebuildCollections();
+        app.rebuildList(4);
+
+        const auto cycle = [&] {
+            command(favoritesId);
+            app.rebuildList(2);
+            command(toggleGroupsId);
+            command(toggleGroupsId);
+            command(historyId);
+            SetWindowTextW(app.search_, L"pm");
+            command(closeSearchId);
+            app.rebuildList(4);
+            app.status(L"");
+            qa::pump();
+        };
+        cycle();
+        const auto process = GetCurrentProcess();
+        const auto gdi = GetGuiResources(process, GR_GDIOBJECTS), user = GetGuiResources(process, GR_USEROBJECTS);
+        CHECK(gdi && user);
+        for (int i = 0; i < 40; ++i) {
+            cycle();
+            if (i % 5 == 0) {
+                app.fonts();
+                qa::exerciseDialog(window, [&] { command(editId); }, [&](HWND form) {
+                    CHECK(GetDlgItem(form, 104));
+                    SendDlgItemMessageW(form, IDCANCEL, BM_CLICK, 0, 0);
+                });
+            }
+        }
+        qa::pump();
+        const auto afterGdi = GetGuiResources(process, GR_GDIOBJECTS);
+        const auto afterUser = GetGuiResources(process, GR_USEROBJECTS);
+        std::printf("40 UI cycles GDI %lu -> %lu, USER %lu -> %lu\n", gdi, afterGdi, user, afterUser);
+        CHECK(afterGdi <= gdi + 4 && afterUser <= user + 4);
+    }
+
+    void run() {
+        app.previous_ = nullptr;
+        ShowWindow(window, SW_SHOWNORMAL);
+        CHECK(IsWindowVisible(window) && !app.listen_ && !app.tray_.hWnd);
+        view(L"initial");
+        seed();
+        CHECK(app.image_ && app.visible_.size() == 10);
+        view(L"history");
+        CHECK(qa::nameOf(app.history_) == L"历史，当前视图");
+        SendMessageW(app.favorites_, BM_CLICK, 0, 0);
+        CHECK(app.visible_.size() == 7 && IsWindowVisible(app.tree_.window));
+        app.rebuildList(2);
+        view(L"favorites");
+        markdownChecks();
+        CHECK(qa::nameOf(app.favorites_) == L"收藏，当前视图");
+        CHECK(qa::nameOf(app.markdown_) == L"Markdown 预览");
+        view(L"compact", 665, 434);
+        view(nullptr, 665, 434, 120);
+        view(nullptr, 665, 434, 144);
+        view(nullptr, 665, 434, 192);
+        view(nullptr, 1156, 704);
+        command(toggleGroupsId);
+        view(L"folded");
+        command(toggleGroupsId);
+        command(historyId);
+        SendMessageW(app.findButton_, BM_CLICK, 0, 0);
+        CHECK(app.searching_ && GetFocus() == app.search_);
+        SetWindowTextW(app.search_, L"没有结果");
+        CHECK(app.visible_.empty() && !IsWindowEnabled(app.paste_));
+        view(L"empty");
+        SendMessageW(app.clearSearch_, BM_CLICK, 0, 0);
+        app.rebuildList(4);
+        view(L"text");
+        CHECK(qa::nameOf(app.search_) == L"搜索剪贴板");
+        CHECK(qa::nameOf(app.body_) == L"正文预览");
+        CHECK(qa::nameOf(app.list_) == L"剪贴记录");
+        CHECK(qa::nameOf(app.copy_) == L"复制");
+        view(nullptr, 1440, 900);
+        view(nullptr, 960, 540, 120);
+        view(L"scaled", 788, 490, 144);
+        view(nullptr, 680, 442, 192);
+        view(nullptr, 665, 434, 192);
+        view(nullptr);
+        interactionChecks();
+        groupChecks();
+        editorChecks();
+        lifecycleChecks();
+    }
+};
+}
+}
+
+namespace qa {
+void uiTests(const fs::path& root, const fs::path& snapshots) {
+    clipnest::App app(root / L"ui");
+    CHECK(app.open());
+    HWND window = app.create(GetModuleHandleW(nullptr));
+    CHECK(window != nullptr);
+    clipnest::AppTests{app, snapshots, window}.run();
+    DestroyWindow(window);
+}
+}

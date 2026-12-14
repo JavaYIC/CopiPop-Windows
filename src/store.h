@@ -3,10 +3,15 @@
 #include "model.h"
 
 #include <filesystem>
+#include <map>
+#include <unordered_map>
 
 struct sqlite3;
 
 namespace clipnest {
+
+class NoteChanges;
+enum class PayloadRead { Loaded, Unavailable, Busy };
 
 class Store {
 public:
@@ -17,13 +22,28 @@ public:
     Store& operator=(const Store&) = delete;
 
     bool open();
+    bool openReadOnly();
+    const std::filesystem::path& favoritesFolder() const noexcept { return favorites_; }
+    std::filesystem::path favoriteFile(uint64_t id) const;
+    bool changeFavoritesFolder(const std::filesystem::path& path);
+    bool syncFavorites(bool& changed, bool forceRead = false);
+    bool pendingRemovals() const noexcept { return !missingSince_.empty(); }
+    const std::vector<std::wstring>& groups() const noexcept { return groups_; }
+    bool createGroup(const std::wstring& group);
+    bool renameGroup(const std::wstring& group, const std::wstring& next);
+    bool moveGroup(const std::wstring& group, const std::wstring& parent);
+    bool moveFavorites(const std::vector<uint64_t>& ids, const std::wstring& target);
     const std::vector<Clip>& items() const noexcept { return items_; }
-    bool capture(Clip clip, Payload payload);
-    bool add(Clip clip, Payload payload);
+    const Clip* find(uint64_t id) const;
+    uint64_t revision() const noexcept { return revision_; }
+    bool capture(Clip clip, Payload payload, uint64_t* savedId = nullptr);
+    bool add(Clip clip, Payload payload, uint64_t* savedId = nullptr);
     bool update(Clip clip);
-    bool replace(Clip clip, Payload payload);
-    bool erase(uint64_t id);
+    bool replace(Clip clip, Payload payload, bool preserveRich = false);
+    bool erase(uint64_t id) { return eraseMany({id}); }
+    bool eraseMany(const std::vector<uint64_t>& ids);
     bool load(uint64_t id, Payload& payload) const;
+    PayloadRead readPayload(uint64_t id, Payload& payload) const;
     bool exportLibrary(const std::filesystem::path& file) const;
     bool importLibrary(const std::filesystem::path& file);
     bool saveShortcut(unsigned slot, uint64_t id);
@@ -31,11 +51,29 @@ public:
 
 private:
     bool refresh();
-    bool save(Clip clip, const Payload& payload, bool deduplicate);
+    bool materializeNotes(NoteChanges& files, bool all);
+    using NoteStamps = std::map<int64_t, std::wstring>;
+    bool reconcileNotes(NoteChanges& files, std::vector<std::wstring>& groups, bool& changed, bool& complete,
+                        NoteStamps& nextRead);
+    bool replaceRow(const Clip& clip, const std::vector<uint8_t>& encoded, bool preserveRich, bool trimHistory);
+    bool adoptNote(const std::filesystem::path& path, const std::wstring& body,
+                   const std::vector<uint8_t>& encoded);
+    bool ensureFavoritesFolder();
+    bool recordIdentity(uint64_t id, const std::filesystem::path& path);
+    bool updateNote(NoteChanges& files, const Clip& clip, const Payload* replacement);
+    std::filesystem::path assignNoteName(const NoteChanges& files, const Clip& clip,
+                                         const std::filesystem::path& previous = {});
+    bool save(Clip clip, const Payload& payload, bool deduplicate, uint64_t* savedId);
 
     std::filesystem::path folder_;
+    std::filesystem::path favorites_;
+    std::vector<std::wstring> groups_;
+    std::map<int64_t, uint64_t> missingSince_;
+    NoteStamps lastRead_;
     sqlite3* db_ = nullptr;
     std::vector<Clip> items_;
+    std::unordered_map<uint64_t, size_t> positions_;
+    uint64_t revision_ = 0;
 };
 
 } // namespace clipnest

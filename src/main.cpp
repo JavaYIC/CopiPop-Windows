@@ -3,11 +3,25 @@
 #include <commctrl.h>
 #include <ole2.h>
 #include <shellapi.h>
+#include <shlobj.h>
+
+// Instantiate the accessibility service GUIDs in this translation unit.
+#include <initguid.h>
+#include <oleacc.h>
+#undef INITGUID
+#include <guiddef.h>
 
 #include "brand.h"
+#include "controls.h"
 #include "clipboard.h"
 #include "dialog.h"
+#include "favorites.h"
+#include "group_tree.h"
+#include "markdown.h"
+#include "sea_rows.h"
 #include "store.h"
+#include "search.h"
+#include "thumbnails.h"
 #include "update_install.h"
 #include "update_network.h"
 #include "version.h"
@@ -36,15 +50,27 @@ constexpr wchar_t instanceMutex[] = L"Local\\ClipNest.Palette.1";
 constexpr UINT trayMessage = WM_APP + 1;
 constexpr UINT revealMessage = WM_APP + 2;
 constexpr UINT updateReadyMessage = WM_APP + 3;
+constexpr UINT thumbnailsReadyMessage = WM_APP + 4;
 constexpr UINT_PTR captureTimer = 1;
 constexpr UINT_PTR pasteTimer = 2;
 constexpr UINT_PTR updateCheckTimer = 3;
 constexpr UINT_PTR updateApplyTimer = 4;
 constexpr UINT updateCheckInterval = 30 * 60 * 1000;
-constexpr int historyRowHeight = 61;
+constexpr int historyRowHeight = 77;
+constexpr int thumbnailSize = 39;
+constexpr int closeSearchId = 281, optionsId = 282;
+constexpr int defaultWidth = 1156, defaultHeight = 704;
+constexpr int expandId = 226, minimizeId = 227, maximizeId = 228, closeId = 229;
+constexpr int newMarkdownId = 219, editMarkdownId = 220;
+constexpr UINT_PTR feedbackTimer = 5;
+constexpr UINT_PTR notesTimer = 6;
+constexpr UINT_PTR dragTimer = 7;
+constexpr int openNotesId = 270, changeNotesId = 271, locateNoteId = 272, syncNotesId = 273;
+constexpr int createGroupId = 274, renameGroupId = 275, deleteGroupId = 276;
+constexpr int groupTreeId = 277, toggleGroupsId = 278, childGroupId = 279, addGroupId = 280;
 constexpr int paletteHotkey = 1, queueHotkey = 2, pasteSlotHotkey = 10, saveSlotHotkey = 30;
-constexpr wchar_t manualSource[] = L"手动创建";
 constexpr int searchId = 101, listId = 106;
+constexpr int emptyActionId = 283, filterSummaryId = 284, filtersId = 285;
 constexpr int newId = 201, moreId = 202, pasteId = 203, plainId = 204, editId = 205, pinId = 206;
 constexpr int copyId = 207, joinId = 208, queueId = 209, eraseId = 210, exportId = 211,
               importId = 212, helpId = 213, exitId = 214, showId = 215,
@@ -53,9 +79,9 @@ constexpr int copyId = 207, joinId = 208, queueId = 209, eraseId = 210, exportId
               bindId = 230, unbindId = 250, typeFilterId = 300, timeFilterId = 320, folderMenuId = 400;
 
 struct FilterKind { const wchar_t* name; Kind kind; };
-constexpr std::array<FilterKind, 7> kinds{{
+constexpr std::array<FilterKind, 8> kinds{{
     {L"文本", Kind::Text}, {L"链接", Kind::Link}, {L"图片", Kind::Image}, {L"文件", Kind::Files},
-    {L"富文本", Kind::RichText}, {L"邮箱", Kind::Email}, {L"颜色", Kind::Color}
+    {L"富文本", Kind::RichText}, {L"邮箱", Kind::Email}, {L"颜色", Kind::Color}, {L"Markdown", Kind::Markdown}
 }};
 constexpr std::array<int64_t, 4> timeRanges{0, 24 * 3600, 7 * 24 * 3600, 30 * 24 * 3600};
 constexpr std::array<const wchar_t*, timeRanges.size()> timeNames{L"全部时间", L"近 24 小时", L"近 7 天", L"近 30 天"};
@@ -71,11 +97,6 @@ std::wstring controlText(HWND control) {
     return text;
 }
 
-std::wstring fold(std::wstring_view value) {
-    std::wstring result(value);
-    if (!result.empty()) CharLowerBuffW(result.data(), static_cast<DWORD>(result.size()));
-    return result;
-}
 
 std::wstring trim(std::wstring value) {
     const auto start = value.find_first_not_of(L" \t\r\n");
@@ -85,25 +106,26 @@ std::wstring trim(std::wstring value) {
 
 std::wstring oneLine(std::wstring_view value, size_t limit = 175) {
     std::wstring result(value.substr(0, limit));
+    if (!result.empty() && IS_HIGH_SURROGATE(result.back())) result.pop_back();
     for (auto& ch : result) if (ch == L'\r' || ch == L'\n' || ch == L'\t') ch = L' ';
     return result;
 }
 
-bool containsTerms(std::wstring_view query, const Clip& clip) {
-    if (query.empty()) return true;
-    std::wstring content = fold(clip.title + L"\n" + clip.text + L"\n" + clip.source +
-        L"\n" + clip.group + L"\n" + clip.tags + L"\n" + clip.keyword);
-    auto start = query.find_first_not_of(L" \t");
-    while (start != std::wstring_view::npos) {
-        const auto end = query.find_first_of(L" \t", start);
-        if (content.find(query.substr(start, end - start)) == std::wstring::npos) return false;
-        start = end == std::wstring_view::npos ? end : query.find_first_not_of(L" \t", end);
+std::wstring bodyTitle(std::wstring_view body, Kind kind) {
+    const auto start = body.find_first_not_of(L" \r\n\t");
+    if (start == body.npos) return {};
+    body.remove_prefix(start);
+    auto title = trim(oneLine(body.substr(0, body.find_first_of(L"\r\n")), 90));
+    if (kind == Kind::Markdown) {
+        const auto hashes = title.find_first_not_of(L'#');
+        if (hashes >= 1 && hashes <= 6 && title[hashes] == L' ') title = trim(title.substr(hashes + 1));
     }
-    return true;
+    return title;
 }
 
+
 std::wstring formatTime(int64_t copied, const wchar_t* pattern) {
-    if (!copied) return {};
+    if (copied <= 0 || copied > 32535215999LL) return {};
     const auto raw = static_cast<std::time_t>(copied);
     std::tm local{};
     if (localtime_s(&local, &raw)) return {};
@@ -111,20 +133,23 @@ std::wstring formatTime(int64_t copied, const wchar_t* pattern) {
     return std::wcsftime(output, std::size(output), pattern, &local) ? output : L"";
 }
 
-std::wstring expandSnippet(std::wstring text) {
+std::wstring expandSnippet(std::wstring_view text) {
     const auto now = std::time(nullptr);
-    const std::pair<std::wstring_view, std::wstring> fields[]{
-        {L"{{date}}", formatTime(now, L"%Y-%m-%d")},
-        {L"{{time}}", formatTime(now, L"%H:%M")}
-    };
-    for (const auto& [key, value] : fields) {
-        size_t position = 0;
-        while ((position = text.find(key, position)) != std::wstring::npos) {
-            text.replace(position, key.size(), value);
-            position += value.size();
-        }
+    const auto date = formatTime(now, L"%Y-%m-%d");
+    const auto time = formatTime(now, L"%H:%M");
+    std::wstring result;
+    result.reserve(text.size());
+    size_t start = 0, pos = 0;
+    while ((pos = text.find(L"{{", pos)) != text.npos) {
+        const auto key = text.substr(pos, 8);
+        const auto* value = key == L"{{date}}" ? &date : key == L"{{time}}" ? &time : nullptr;
+        if (!value) { ++pos; continue; }
+        result.append(text.substr(start, pos - start)).append(*value);
+        if (result.size() >= 16 * 1024 * 1024) return {};
+        start = pos += key.size();
     }
-    return text;
+    result.append(text.substr(start));
+    return result;
 }
 
 HWND externalTarget(HWND candidate, HWND main) {
@@ -145,30 +170,43 @@ HWND outsideWindow(HWND main) {
     return externalTarget(GetForegroundWindow(), main);
 }
 
-void fill(HDC dc, const RECT& area, COLORREF color) {
-    const auto brush = GetSysColorBrush(COLOR_WINDOW);
-    SetDCBrushColor(dc, color);
-    const auto dcBrush = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
-    FillRect(dc, &area, dcBrush ? dcBrush : brush);
+using ui::drawText;
+using ui::fill;
+using ui::rounded;
+
+// GDI region coordinates are relative to the device, including on partial repaints.
+void clipRounded(HDC dc, int x, int y, int width, int height, int diameter) {
+    POINT origin{x, y};
+    LPtoDP(dc, &origin, 1);
+    if (auto mask = CreateRoundRectRgn(origin.x, origin.y, origin.x + width + 1, origin.y + height + 1,
+                                       diameter, diameter)) {
+        ExtSelectClipRgn(dc, mask, RGN_AND);
+        DeleteObject(mask);
+    }
 }
 
-void rounded(HDC dc, const RECT& area, int diameter, COLORREF color, COLORREF border) {
-    const auto brush = SelectObject(dc, GetStockObject(DC_BRUSH));
-    const auto pen = SelectObject(dc, GetStockObject(DC_PEN));
-    SetDCBrushColor(dc, color);
-    SetDCPenColor(dc, border);
-    RoundRect(dc, area.left, area.top, area.right, area.bottom, diameter, diameter);
-    SelectObject(dc, pen);
-    SelectObject(dc, brush);
+constexpr UINT centered = DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX;
+
+
+sea::Badge badgeFor(Kind kind) {
+    switch (kind) {
+    case Kind::Markdown: return {RGB(226,236,254), RGB(37,89,190), L"\uE8A5", true};
+    case Kind::RichText: return {RGB(241,233,250), RGB(140,86,186), L"\uE8D2", true};
+    case Kind::Link:     return {RGB(230,239,254), RGB(37,108,217), L"\uE71B", true};
+    case Kind::Color:    return {RGB(252,233,223), RGB(213,99,59), L"\uE790", true};
+    case Kind::Image:    return {RGB(222,244,239), RGB(30,133,119), L"\uEB9F", true};
+    case Kind::Files:    return {RGB(252,241,216), RGB(173,119,34), L"\uE8B7", true};
+    case Kind::Email:    return {RGB(231,235,253), RGB(82,99,185), L"\uE715", true};
+    default:             return {RGB(221,245,239), RGB(20,133,116), L"\uE8A5", true};
+    }
 }
 
-void drawText(HDC dc, HFONT font, COLORREF color, std::wstring_view text, RECT area,
-              UINT flags = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX) {
-    const auto old = SelectObject(dc, font);
-    SetTextColor(dc, color);
-    SetBkMode(dc, TRANSPARENT);
-    DrawTextW(dc, text.data(), static_cast<int>(text.size()), &area, flags);
-    SelectObject(dc, old);
+std::wstring imageDescription(const ImageInfo& image) {
+    wchar_t size[48]{};
+    if (image.bytes >= 1024 * 1024)
+        swprintf_s(size, L"%.2f MB", image.bytes / 1048576.0);
+    else swprintf_s(size, L"%.1f KB", image.bytes / 1024.0);
+    return std::to_wstring(image.width) + L" × " + std::to_wstring(image.height) + L"  ·  " + size;
 }
 
 struct UpdateWork {
@@ -188,8 +226,10 @@ enum class UpdateTask { Idle, Check, Download };
 
 struct HistoryRow {
     uint64_t id;
-    std::wstring title, kind, copied;
+    std::wstring title, subtitle;
     bool pinned;
+    Kind kind;
+    sea::Badge badge;
 };
 
 struct HistoryViewport {
@@ -208,13 +248,15 @@ struct HistoryViewport {
 
 class App {
 public:
-    explicit App(std::filesystem::path folder) : store_(std::move(folder)) {}
+    explicit App(std::filesystem::path folder) : store_(folder), thumbnails_(std::move(folder)) {}
     bool open() { return store_.open(); }
+    void startMonitoring();
     HWND create(HINSTANCE instance);
     bool handleInput(const MSG& message);
     void show(bool reset);
 
 private:
+    friend struct AppTests;
     static LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
     static LRESULT CALLBACK historyProc(HWND list, UINT message, WPARAM wParam, LPARAM lParam,
                                         UINT_PTR subclass, DWORD_PTR context);
@@ -224,19 +266,33 @@ private:
     void initialize();
     void fonts();
     void layout();
-    void draw();
+    void draw(HDC dc);
+    void drawFolder(HDC dc, int x, int y, COLORREF color, bool add = false) const;
+    void setExpanded(bool expanded);
+    void paintScrollThumb(HDC dc, const RECT& area);
+    void scrollToPointer(int y);
     bool drawItem(const DRAWITEMSTRUCT& draw);
     void drawHistoryRow(HDC dc, const RECT& area, size_t index, bool highlighted);
     bool scrollHistory(WPARAM wParam);
-    void paintHistory();
+    void paintHistory(HDC print = nullptr);
     void alignHistory(int pointerY = -1);
     void notifyTray(bool add);
-    void status(std::wstring value);
+    void status(std::wstring value, bool problem = false);
     void rebuildCollections();
+    void refreshTree();
+    void groupMenu(POINT screen);
+    LRESULT treeNotify(const NMHDR& header);
+    void trackGroupDrag(POINT point, bool release);
+    void endGroupDrag();
+    void watchNotes();
+    bool syncNotes(bool force);
     void rebuildList(uint64_t select = 0);
     void openSearch();
     void closeSearch();
     void resetFilters();
+    void updateFilters();
+    void selectRow(int index);
+    int hitRow(POINT pt) const;
     void focusList();
     void preview();
     const Clip* find(uint64_t id) const;
@@ -245,10 +301,13 @@ private:
     void navigate(int delta);
     void capture();
     void doCommand(int command);
-    void actions(HWND anchor, bool forSelection, bool tray = false);
-    void edit(bool create);
+    void actions(HWND anchor, bool forSelection, bool tray = false, bool onlyFilters = false);
+    void edit(bool create, bool markdown = false);
     void pasteSelection(bool plain, bool merge);
-    void publish(Payload payload, HWND target, bool copyOnly);
+    void copyClip(uint64_t id, bool hideAfterCopy);
+    void publish(Payload payload, HWND target, bool hideAfterCopy, uint64_t queued = 0);
+    void advanceQueue(uint64_t queued);
+    void cancelPaste();
     bool payloadFor(uint64_t id, bool plain, Payload& payload) const;
     void finishPaste();
     void bindCurrent(unsigned slot);
@@ -260,38 +319,104 @@ private:
     void handleUpdateResult();
 
     Store store_;
+    HANDLE notesWatch_ = INVALID_HANDLE_VALUE;
+    ULONGLONG notesRetryAt_ = 0;
+    ImageThumbnails thumbnails_;
     HWND window_ = nullptr;
     HWND search_ = nullptr, list_ = nullptr, body_ = nullptr, feedback_ = nullptr;
+    HWND markdown_ = nullptr, edit_ = nullptr, tips_ = nullptr;
+    HWND clearSearch_ = nullptr, filters_ = nullptr, filterSummary_ = nullptr;
+    HWND emptyAction_ = nullptr, queueButton_ = nullptr;
+    bool hasQuery_ = false;
+    std::wstring activeFilters_, emptyHint_, lastPreview_;
+    ClipSearch searchIndex_;
+    uint64_t lastPreviewId_ = 0;
+    int markdownWidth_ = 0;
+    bool rendered_ = false, multiple_ = false;
+    std::optional<bool> lastMultiMode_, lastPinned_;
+    bool feedbackProblem_ = false;
+    std::wstring feedbackText_;
+    HWND findButton_ = nullptr, addNote_ = nullptr, copy_ = nullptr, options_ = nullptr;
     HWND history_ = nullptr, favorites_ = nullptr, more_ = nullptr, paste_ = nullptr, pin_ = nullptr;
-    HWND upgrade_ = nullptr;
+    HWND upgrade_ = nullptr, expand_ = nullptr;
+    HWND minimize_ = nullptr, maximize_ = nullptr, close_ = nullptr;
     HWND previous_ = nullptr;
-    HFONT font_ = nullptr, strong_ = nullptr, small_ = nullptr;
+    HFONT font_ = nullptr, strong_ = nullptr, small_ = nullptr, heading_ = nullptr;
+    HFONT wordmark_ = nullptr, glyph_ = nullptr, glyphSmall_ = nullptr, bodyFont_ = nullptr;
+    HFONT section_ = nullptr, rowFont_ = nullptr, tileFont_ = nullptr;
     HICON icon_ = nullptr;
     HBITMAP image_ = nullptr;
     uint64_t imageId_ = 0;
-    int imageWidth_ = 0, imageHeight_ = 0;
+    ImageInfo imageInfo_{};
     UINT taskbarCreated_ = 0;
     NOTIFYICONDATAW tray_{};
-    RECT listBox_{}, previewBox_{}, imageBox_{}, tabsBox_{};
+    RECT listBox_{}, previewBox_{}, imageBox_{}, rail_{}, sidebar_{}, searchBox_{};
+    int groupTop_ = 0, footerTop_ = 0;
+    size_t pinnedCount_ = 0;
+    bool searching_ = false, slim_ = false;
+    RECT scrollThumb_{};
+    int thumbGrab_ = -1;
     int dpi_ = 96;
     bool busy_ = false, closing_ = false, listen_ = false, hotkeysHealthy_ = true, contentDirty_ = false;
-    bool searchOpen_ = false, favoritesOnly_ = false;
+    bool expanded_ = false, favoritesOnly_ = false;
+    GroupTree tree_;
+    HWND toggleGroups_ = nullptr, addGroup_ = nullptr;
+    bool folded_ = false, rootOnly_ = false, favoriteLayout_ = true;
+    struct GroupDrag {
+        POINT start{};
+        std::vector<uint64_t> clips;
+        std::wstring group;
+        int row = -1;
+        bool active = false;
+        HTREEITEM hover = nullptr;
+        ULONGLONG since = 0;
+    };
+    std::optional<GroupDrag> groupDrag_;
     int captureAttempts_ = 0;
     int sort_ = newestId;
     size_t typeFilter_ = 0, timeFilter_ = 0;
     std::wstring folder_, sourceFilter_;
     std::wstring previewTitle_, previewDetails_;
+    Kind previewKind_ = Kind::Text;
     std::vector<std::wstring> folders_, sources_;
     std::vector<HistoryRow> visible_;
     HistoryViewport historyViewport_;
     std::vector<uint64_t> queue_;
     size_t queuePosition_ = 0;
-    struct PendingPaste { Payload payload; HWND target; ULONGLONG deadline; };
+    struct PendingPaste {
+        Payload payload;
+        HWND target;
+        DWORD process, sequence;
+        ULONGLONG deadline;
+        uint64_t queued;
+    };
     std::optional<PendingPaste> pending_;
     UpdateTask updateTask_ = UpdateTask::Idle;
     std::optional<UpdateRelease> availableUpdate_;
     std::shared_ptr<UpdateWork> updateWork_ = std::make_shared<UpdateWork>();
 };
+
+
+LRESULT CALLBACK previewInput(HWND view, UINT message, WPARAM wParam, LPARAM lParam,
+                              UINT_PTR subclass, DWORD_PTR) {
+    if (message == WM_LBUTTONDBLCLK) {
+        const HWND owner = GetParent(view);
+        if (GetWindowLongW(GetDlgItem(owner, editId), GWL_STYLE) & WS_VISIBLE)
+            PostMessageW(owner, WM_COMMAND, editId, 0);
+        return 0;
+    }
+    if (message == WM_NCDESTROY) RemoveWindowSubclass(view, previewInput, subclass);
+    if (message == WM_SETFOCUS || message == WM_KILLFOCUS)
+        InvalidateRect(GetParent(view), nullptr, FALSE);
+    const auto result = DefSubclassProc(view, message, wParam, lParam);
+    // Keep the native selection and keyboard focus without drawing an insertion caret.
+    if (GetFocus() == view) {
+        GUITHREADINFO gui{sizeof(gui)};
+        if (GetGUIThreadInfo(GetCurrentThreadId(), &gui) && gui.hwndCaret == view)
+            DestroyCaret();
+    }
+    return result;
+}
 
 LRESULT CALLBACK App::windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
     if (message == WM_NCCREATE) {
@@ -320,44 +445,90 @@ HWND App::create(HINSTANCE instance) {
     POINT cursor{};
     GetCursorPos(&cursor);
     GetMonitorInfoW(MonitorFromPoint(cursor, MONITOR_DEFAULTTOPRIMARY), &work);
-    const int width = (std::min)(MulDiv(1056, dpi, 96), static_cast<int>(work.rcWork.right - work.rcWork.left));
-    const int height = (std::min)(MulDiv(624, dpi, 96), static_cast<int>(work.rcWork.bottom - work.rcWork.top));
-    return CreateWindowExW(WS_EX_CONTROLPARENT, windowClass, L"CopiPop", style,
+    const int width = (std::min)(MulDiv(defaultWidth, dpi, 96), static_cast<int>(work.rcWork.right - work.rcWork.left));
+    const int height = (std::min)(MulDiv(defaultHeight, dpi, 96), static_cast<int>(work.rcWork.bottom - work.rcWork.top));
+    auto window = CreateWindowExW(WS_EX_CONTROLPARENT, windowClass, L"CopiPop", style,
         work.rcWork.left + (work.rcWork.right - work.rcWork.left - width) / 2,
         work.rcWork.top + (work.rcWork.bottom - work.rcWork.top - height) / 2,
         width, height, nullptr, nullptr, instance, this);
+    // The monitor under the pointer can have a different scale from the primary.
+    if (window && dpi_ != static_cast<int>(dpi)) {
+        const int workW = work.rcWork.right - work.rcWork.left, workH = work.rcWork.bottom - work.rcWork.top;
+        const int actualW = (std::min)(u(defaultWidth), workW), actualH = (std::min)(u(defaultHeight), workH);
+        SetWindowPos(window, nullptr, work.rcWork.left + (workW - actualW) / 2,
+            work.rcWork.top + (workH - actualH) / 2, actualW, actualH, SWP_NOACTIVATE | SWP_NOZORDER);
+    }
+    return window;
 }
 
 HWND App::child(DWORD ex, const wchar_t* cls, const wchar_t* title, DWORD style, int id) {
-    return CreateWindowExW(ex, cls, title, WS_CHILD | WS_VISIBLE | style, 0, 0, 0, 0, window_,
+    auto handle = CreateWindowExW(ex, cls, title, WS_CHILD | WS_VISIBLE | style, 0, 0, 0, 0, window_,
         reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), GetModuleHandleW(nullptr), nullptr);
+    if (handle && lstrcmpW(cls, L"BUTTON") == 0) SetWindowSubclass(handle, ui::trackButton, id, 0);
+    return handle;
 }
 
 void App::initialize() {
     dpi_ = static_cast<int>(GetDpiForWindow(window_));
     const auto instance = GetModuleHandleW(nullptr);
     icon_ = LoadIconW(instance, MAKEINTRESOURCEW(101));
-    taskbarCreated_ = RegisterWindowMessageW(L"TaskbarCreated");
-    search_ = child(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, searchId);
-    SendMessageW(search_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"搜索内容、标签或短语缩写"));
+    search_ = child(0, L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, searchId);
+    SendMessageW(search_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"搜索剪贴板"));
     SendMessageW(search_, EM_SETLIMITTEXT, 256, 0);
-    ShowWindow(search_, SW_HIDE);
+    ui::accessibleName(search_, L"搜索剪贴板");
     history_ = child(0, L"BUTTON", L"历史", WS_TABSTOP | BS_OWNERDRAW, historyId);
     favorites_ = child(0, L"BUTTON", L"收藏", WS_TABSTOP | BS_OWNERDRAW, favoritesId);
+    filters_ = child(0, L"BUTTON", L"筛选与排序", WS_TABSTOP | BS_OWNERDRAW, filtersId);
     more_ = child(0, L"BUTTON", L"更多", WS_TABSTOP | BS_OWNERDRAW, moreId);
-    list_ = child(0, L"LISTBOX", L"", WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY | LBS_OWNERDRAWFIXED |
+    filterSummary_ = child(0, L"BUTTON", L"清除筛选", WS_TABSTOP | BS_OWNERDRAW, filterSummaryId);
+    options_ = child(0, L"BUTTON", L"更多选项", WS_TABSTOP | BS_OWNERDRAW, optionsId);
+    findButton_ = child(0, L"BUTTON", L"查找 (Ctrl+F)", WS_TABSTOP | BS_OWNERDRAW, searchMenuId);
+    clearSearch_ = child(0, L"BUTTON", L"退出查找 (Esc)", WS_TABSTOP | BS_OWNERDRAW, closeSearchId);
+    addNote_ = child(0, L"BUTTON", L"新建 Markdown (Ctrl+M)", WS_TABSTOP | BS_OWNERDRAW, newMarkdownId);
+    toggleGroups_ = child(0, L"BUTTON", L"收起分组", WS_TABSTOP | BS_OWNERDRAW, toggleGroupsId);
+    addGroup_ = child(0, L"BUTTON", L"新建分组", WS_TABSTOP | BS_OWNERDRAW, addGroupId);
+    tree_.window = child(0, WC_TREEVIEWW, L"收藏分组", WS_TABSTOP | TVS_HASBUTTONS | TVS_LINESATROOT |
+        TVS_FULLROWSELECT | TVS_SHOWSELALWAYS | TVS_NOHSCROLL | TVS_NOTOOLTIPS, groupTreeId);
+    TreeView_SetBkColor(tree_.window, background);
+    TreeView_SetExtendedStyle(tree_.window, TVS_EX_DOUBLEBUFFER, TVS_EX_DOUBLEBUFFER);
+    list_ = child(0, L"LISTBOX", L"", WS_TABSTOP | LBS_NOTIFY | LBS_OWNERDRAWFIXED |
         LBS_HASSTRINGS | LBS_EXTENDEDSEL | LBS_NOINTEGRALHEIGHT, listId);
     SetWindowSubclass(list_, historyProc, listId, reinterpret_cast<DWORD_PTR>(this));
-    body_ = child(0, L"EDIT", L"", ES_MULTILINE | ES_READONLY | WS_VSCROLL | ES_AUTOVSCROLL);
-    feedback_ = child(0, L"STATIC", L"", SS_ENDELLIPSIS);
+    ui::accessibleName(list_, L"剪贴记录");
+    body_ = child(0, L"EDIT", L"", WS_TABSTOP | ES_MULTILINE | ES_READONLY | WS_VSCROLL | ES_AUTOVSCROLL);
+    ui::accessibleName(body_, L"正文预览");
+    SetWindowSubclass(body_, previewInput, editId, 0);
+    feedback_ = child(0, L"STATIC", L"", SS_LEFT | SS_NOPREFIX | SS_NOTIFY);
     ShowWindow(feedback_, SW_HIDE);
     upgrade_ = child(0, L"BUTTON", L"升级并重启", WS_TABSTOP | BS_OWNERDRAW, upgradeId);
     ShowWindow(upgrade_, SW_HIDE);
+    emptyAction_ = child(0, L"BUTTON", L"新建短语", WS_TABSTOP | BS_OWNERDRAW, emptyActionId);
+    queueButton_ = child(0, L"BUTTON", L"设为顺序粘贴队列", WS_TABSTOP | BS_OWNERDRAW, queueId);
     paste_ = child(0, L"BUTTON", L"粘贴", WS_TABSTOP | BS_OWNERDRAW, pasteId);
+    copy_ = child(0, L"BUTTON", L"复制", WS_TABSTOP | BS_OWNERDRAW, copyId);
     pin_ = child(0, L"BUTTON", L"收藏", WS_TABSTOP | BS_OWNERDRAW, pinId);
+    edit_ = child(0, L"BUTTON", L"编辑 (Ctrl+E)", WS_TABSTOP | BS_OWNERDRAW, editId);
+    expand_ = child(0, L"BUTTON", L"放大预览", WS_TABSTOP | BS_OWNERDRAW, expandId);
+    minimize_ = child(0, L"BUTTON", L"最小化", BS_OWNERDRAW, minimizeId);
+    maximize_ = child(0, L"BUTTON", L"最大化", BS_OWNERDRAW, maximizeId);
+    close_ = child(0, L"BUTTON", L"关闭", BS_OWNERDRAW, closeId);
+    tips_ = ui::createTips(window_, u(350));
+    for (auto control : {more_, filters_, findButton_, clearSearch_, addNote_, edit_, expand_, toggleGroups_,
+                         addGroup_, minimize_, maximize_, close_, pin_, paste_, filterSummary_, feedback_}) {
+        ui::tip(tips_, control, controlText(control).c_str());
+    }
+    ui::tip(tips_, copy_, L"复制 (Ctrl+C)");
+    ui::tip(tips_, queueButton_, L"设为顺序粘贴队列 (Ctrl+Alt+B 逐条粘贴)");
     fonts();
+    layout();
     rebuildCollections();
     rebuildList();
+}
+
+// Keep desktop integration separate from constructing the native controls.
+// A failed window creation must not leave listeners or shortcuts behind.
+void App::startMonitoring() {
+    taskbarCreated_ = RegisterWindowMessageW(L"TaskbarCreated");
     listen_ = AddClipboardFormatListener(window_) != FALSE;
 
     constexpr UINT common = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
@@ -367,166 +538,528 @@ void App::initialize() {
         hotkeysHealthy_ &= RegisterHotKey(window_, pasteSlotHotkey + slot, common | MOD_SHIFT, '0' + slot) != FALSE;
         hotkeysHealthy_ &= RegisterHotKey(window_, saveSlotHotkey + slot, common | MOD_SHIFT, VK_F1 + slot - 1) != FALSE;
     }
-    if (!listen_) status(L"未能开启剪贴板监听。");
-    else if (!hotkeysHealthy_) status(L"部分全局快捷键已被其他软件占用，可以从托盘打开。");
+    if (!listen_) status(L"未能开启剪贴板监听。", true);
+    else if (!hotkeysHealthy_) status(L"部分全局快捷键已被其他软件占用，可以从托盘打开。", true);
     notifyTray(true);
     SetTimer(window_, updateCheckTimer, 1500, nullptr);
+    watchNotes();
+    syncNotes(true);
+    SetTimer(window_, notesTimer, 1000, nullptr);
+}
+
+void App::watchNotes() {
+    if (notesWatch_ != INVALID_HANDLE_VALUE) FindCloseChangeNotification(notesWatch_);
+    notesWatch_ = FindFirstChangeNotificationW(store_.favoritesFolder().c_str(), TRUE,
+        FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE);
+}
+
+bool App::syncNotes(bool force) {
+    if (busy_ || groupDrag_) return false;
+    const bool retry = store_.pendingRemovals() || (notesRetryAt_ && GetTickCount64() >= notesRetryAt_);
+    if (notesWatch_ != INVALID_HANDLE_VALUE) {
+        const auto signal = WaitForSingleObject(notesWatch_, 0);
+        if (!force && !retry && signal == WAIT_TIMEOUT) return true;
+        if (signal != WAIT_TIMEOUT && !FindNextChangeNotification(notesWatch_)) {
+            FindCloseChangeNotification(notesWatch_);
+            notesWatch_ = INVALID_HANDLE_VALUE;
+        }
+    } else if (!force && !retry && notesRetryAt_) return false;
+    bool changed = false;
+    const bool ok = store_.syncFavorites(changed, force);
+    if (notesWatch_ == INVALID_HANDLE_VALUE || !ok) watchNotes();
+    notesRetryAt_ = ok && notesWatch_ != INVALID_HANDLE_VALUE ? 0 : GetTickCount64() + 5000;
+    if (changed) {
+        if (IsWindowVisible(window_)) {
+            rebuildCollections();
+            rebuildList();
+        } else contentDirty_ = true;
+    }
+    if (!ok && (force || !retry) && !store_.pendingRemovals())
+        status(L"部分收藏文件无法同步，请检查文件夹、容量或 UTF-8 编码。", true);
+    if (force && store_.pendingRemovals()) status(L"正在确认收藏文件是否已删除。");
+    return ok && !store_.pendingRemovals();
 }
 
 void App::fonts() {
-    const auto oldFont = font_, oldStrong = strong_, oldSmall = small_;
-    const auto createFont = [this](int size, int weight) {
-        return CreateFontW(-u(size), 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei UI");
+    const auto make = [this](HFONT& font, int size, int weight, const wchar_t* face) {
+        auto fresh = CreateFontW(-u(size), 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, face);
+        if (fresh && font) DeleteObject(font);
+        if (fresh) font = fresh;
     };
-    font_ = createFont(14, FW_NORMAL);
-    strong_ = createFont(14, FW_SEMIBOLD);
-    small_ = createFont(12, FW_NORMAL);
-    for (HWND control : {search_, history_, favorites_, more_, list_, body_, feedback_, upgrade_, paste_, pin_})
-        SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(control == feedback_ ? small_ : font_), TRUE);
-    SendMessageW(search_, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(u(9), u(8)));
+    make(font_, textSize, FW_NORMAL, textFace);
+    make(strong_, textSize, FW_BOLD, textFace);
+    make(small_, labelSize, FW_NORMAL, textFace);
+    make(heading_, headingSize, FW_BOLD, textFace);
+    make(section_, 19, FW_BOLD, textFace);
+    make(rowFont_, 15, FW_NORMAL, textFace);
+    make(wordmark_, 21, FW_BOLD, L"Segoe UI");
+    make(tileFont_, 18, FW_NORMAL, iconFace);
+    make(glyph_, 16, FW_NORMAL, iconFace);
+    make(glyphSmall_, 12, FW_NORMAL, iconFace);
+    make(bodyFont_, readingSize, FW_NORMAL, textFace);
+    for (HWND control : {search_, history_, favorites_, more_, list_, body_, feedback_, upgrade_, paste_, pin_, expand_}) {
+        auto font = control == feedback_ ? small_ : (control == body_ ? bodyFont_ : font_);
+        SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+    }
+    SendMessageW(search_, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, 0);
     SendMessageW(body_, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(u(2), u(8)));
     SendMessageW(list_, LB_SETITEMHEIGHT, 0, u(historyRowHeight));
-    for (auto old : {oldFont, oldStrong, oldSmall}) if (old) DeleteObject(old);
+    SendMessageW(tree_.window, WM_SETFONT, reinterpret_cast<WPARAM>(font_), TRUE);
+    TreeView_SetIndent(tree_.window, u(16));
+    TreeView_SetItemHeight(tree_.window, u(40));
 }
 
 void App::layout() {
     RECT bounds{};
     GetClientRect(window_, &bounds);
     const int w = bounds.right, h = bounds.bottom;
-    const int padding = u(21), header = u(48), split = w * 57 / 100;
-    const int right = w - padding, top = header + u(searchOpen_ ? 65 : 34);
+    if (favoriteLayout_ != favoritesOnly_) {
+        ui::accessibleName(history_, favoritesOnly_ ? L"历史" : L"历史，当前视图");
+        ui::accessibleName(favorites_, favoritesOnly_ ? L"收藏，当前视图" : L"收藏");
+    }
+    favoriteLayout_ = favoritesOnly_;
+    slim_ = favoritesOnly_ ? folded_ : w < u(880);
+    const bool groupPane = favoritesOnly_ && !folded_ && !expanded_;
+    const int railWidth = slim_ ? u(80) : std::clamp(MulDiv(w, 178, 1000), u(150), u(230));
+    const int listWidth = std::clamp(MulDiv(w, 30, 100), u(224), u(440));
+    const int split = expanded_ ? 0 : railWidth + listWidth;
+    const int inset = w - split < u(380) ? u(15) : w - split < u(500) ? u(24) : u(34);
+    const int left = split + inset, right = w - inset;
+    const bool compact = h < u(565);
+    const int navPad = railWidth < u(175) ? u(8) : u(14);
+    const int navTop = compact ? u(62) : u(86);
+    const int navHeight = slim_ ? u(62) : u(42);
+    groupTop_ = navTop + 2 * navHeight + u(compact ? 14 : 28);
+    footerTop_ = h - u(compact ? 64 : 79);
     const auto move = [](HWND control, int x, int y, int width, int height) {
         MoveWindow(control, x, y, (std::max)(1, width), (std::max)(1, height), TRUE);
     };
-    tabsBox_ = RECT{w / 2 - u(62), u(8), w / 2 + u(62), u(40)};
-    move(history_, tabsBox_.left + u(3), tabsBox_.top + u(3), u(57), u(26));
-    move(favorites_, tabsBox_.right - u(60), tabsBox_.top + u(3), u(57), u(26));
-    move(more_, right - u(44), u(8), u(44), u(32));
-    move(upgrade_, right - u(164), u(8), u(114), u(32));
-    move(search_, padding, header + u(10), split - 2 * padding, u(28));
+    const auto show = [](HWND control, bool visible) {
+        if (visible != ((GetWindowLongW(control, GWL_STYLE) & WS_VISIBLE) != 0))
+            ShowWindow(control, visible ? SW_SHOWNA : SW_HIDE);
+    };
+    rail_ = RECT{0, 0, railWidth, h};
+    sidebar_ = RECT{0, 0, split, h};
+    const int listPad = listWidth < u(290) ? u(7) : u(13);
+    listBox_ = RECT{railWidth + listPad, navTop - u(7), split - listPad, h - u(8)};
+    const int barCenter = listBox_.top / 2;
+    searchBox_ = RECT{listBox_.left, barCenter - u(19), listBox_.right, barCenter + u(19)};
+    const bool showFilters = !expanded_ && !searching_ && listBox_.right - listBox_.left >= u(255);
+    const int navWidth = railWidth - 2 * navPad;
+    move(history_, navPad, navTop, navWidth, navHeight);
+    move(favorites_, navPad, navTop + navHeight + u(6), navWidth, navHeight);
+    move(toggleGroups_, navPad, footerTop_ + u(6), navWidth, h - footerTop_ - u(12));
+    move(options_, navPad, footerTop_ + u(6), navWidth, h - footerTop_ - u(12));
+    move(addGroup_, railWidth - navPad - u(34), groupTop_ + u(12), u(34), u(32));
+    move(tree_.window, navPad, groupTop_ + u(52), navWidth, footerTop_ - groupTop_ - u(56));
+    show(history_, !expanded_);
+    show(favorites_, !expanded_);
+    show(options_, !expanded_ && !favoritesOnly_);
+    show(toggleGroups_, !expanded_ && favoritesOnly_);
+    show(addGroup_, groupPane);
+    show(tree_.window, groupPane);
+    move(filters_, listBox_.right - u(112), barCenter - u(17), u(34), u(34));
+    show(filters_, showFilters);
+    move(findButton_, listBox_.right - u(75), barCenter - u(17), u(34), u(34));
+    move(addNote_, listBox_.right - u(38), barCenter - u(17), u(34), u(34));
+    move(search_, searchBox_.left + u(33), barCenter - u(10),
+         searchBox_.right - searchBox_.left - u(69), u(21));
+    move(clearSearch_, searchBox_.right - u(32), barCenter - u(14), u(27), u(28));
+    show(findButton_, !expanded_ && !searching_);
+    show(addNote_, !expanded_ && !searching_);
+    show(search_, !expanded_ && searching_);
+    show(clearSearch_, !expanded_ && searching_);
+    const bool summary = !activeFilters_.empty() && !expanded_;
+    if (summary) {
+        move(filterSummary_, listBox_.left + u(2), listBox_.top, listBox_.right - listBox_.left - u(4), u(30));
+        listBox_.top += u(38);
+    }
+    show(filterSummary_, summary);
+    move(list_, listBox_.left, listBox_.top, listBox_.right - listBox_.left, listBox_.bottom - listBox_.top);
+    show(list_, !expanded_ && !visible_.empty());
 
-    listBox_ = RECT{padding, top, split - padding, h - padding};
-    previewBox_ = RECT{split, header + 1, w, h};
-    imageBox_ = RECT{split + padding, header + padding, right, h - u(152)};
-    move(list_, listBox_.left, top, listBox_.right - listBox_.left, listBox_.bottom - top);
-    move(body_, imageBox_.left + u(11), imageBox_.top + u(11),
-         imageBox_.right - imageBox_.left - u(22), imageBox_.bottom - imageBox_.top - u(22));
-    move(pin_, right - u(36), imageBox_.bottom + u(13), u(36), u(36));
-    move(paste_, right - u(95), h - u(56), u(95), u(34));
-    move(feedback_, imageBox_.left, h - u(50), right - imageBox_.left - u(106), u(27));
+    previewBox_ = RECT{split, 0, w, h};
+    imageBox_ = RECT{left, u(expanded_ ? 54 : compact ? 116 : 149), right, footerTop_ - u(12)};
+    move(body_, left, imageBox_.top, right - left, imageBox_.bottom - imageBox_.top);
+    move(upgrade_, w - u(252), u(7), u(110), u(29));
+    move(minimize_, w - u(128), u(6), u(40), u(33));
+    move(maximize_, w - u(88), u(6), u(40), u(33));
+    move(close_, w - u(48), u(6), u(40), u(33));
+    const int actionsRight = expanded_ ? w - u(263) : right;
+    const int actionsTop = u(expanded_ ? 6 : compact ? 40 : 56);
+    move(pin_, actionsRight - u(69), actionsTop, u(34), u(34));
+    move(edit_, actionsRight - u(104), actionsTop, u(34), u(34));
+    move(expand_, actionsRight - u(34), actionsTop, u(34), u(34));
+    const int buttonY = (footerTop_ + h - u(40)) / 2;
+    move(more_, left, buttonY, u(33), u(40));
+    const int primary = u(right - left < u(330) ? 96 : 112);
+    const int copyWidth = u(right - left < u(330) ? 80 : 88);
+    const int actionsX = right - primary - u(10) - copyWidth;
+    move(paste_, right - primary, buttonY, primary, u(40));
+    for (auto control : {copy_, queueButton_}) move(control, actionsX, buttonY, copyWidth, u(40));
+    move(emptyAction_, right - u(146), buttonY, u(146), u(40));
+    // A short notification fits on the action line. In narrow windows reserve
+    // two lines in the metadata area instead of painting over the document.
+    if (right - left < u(480) && !expanded_)
+        move(feedback_, left, u(compact ? 76 : 96), right - left, u(compact ? 38 : 44));
+    else
+        move(feedback_, left + u(40), buttonY, actionsX - left - u(48), u(40));
     InvalidateRect(window_, nullptr, FALSE);
 }
 
-void App::draw() {
-    PAINTSTRUCT paint{};
-    HDC dc = BeginPaint(window_, &paint);
+void App::setExpanded(bool expanded) {
+    if (expanded == expanded_ || (expanded && !current())) return;
+    expanded_ = expanded;
+    SetWindowTextW(expand_, expanded ? L"还原预览" : L"放大预览");
+    ui::tip(tips_, expand_, expanded ? L"还原预览" : L"放大预览", true);
+    layout();
+    if (!expanded) refreshTree();
+    preview();
+    if (expanded) SetFocus(expand_);
+    else focusList();
+}
+
+void App::draw(HDC dc) {
     RECT bounds{};
     GetClientRect(window_, &bounds);
     fill(dc, bounds, panel);
-    fill(dc, RECT{0, 0, bounds.right, u(48)}, background);
-    fill(dc, RECT{0, u(48), bounds.right, u(48) + 1}, line);
-    rounded(dc, tabsBox_, u(9), tabTrack, line);
-    fill(dc, previewBox_, brand::preview);
-    fill(dc, RECT{previewBox_.left, previewBox_.top, previewBox_.left + 1, previewBox_.bottom}, line);
-    const bool filtered = typeFilter_ || timeFilter_ || !sourceFilter_.empty();
-    const std::wstring_view heading = !folder_.empty() ? std::wstring_view(folder_) :
-        (filtered ? L"筛选结果" : (favoritesOnly_ ? L"我的收藏" : L"最近"));
-    drawText(dc, small_, muted, heading,
-        RECT{listBox_.left + u(10), listBox_.top - u(29), listBox_.right, listBox_.top});
-    if (visible_.empty()) {
-        RECT textArea = listBox_;
-        textArea.left += u(17);
-        textArea.right -= u(12);
-        textArea.bottom = textArea.top + u(64);
-        const auto help = store_.items().empty() ? L"复制一段文字或图片，历史会显示在这里。" : L"没有符合条件的剪贴。";
-        drawText(dc, font_, muted, help, textArea, DT_WORDBREAK | DT_NOPREFIX);
+    const int left = imageBox_.left, right = imageBox_.right, h = bounds.bottom;
+    const bool compact = h < u(565);
+    const int stroke = (std::max)(1, u(1));
+    if (!expanded_) {
+        fill(dc, rail_, background);
+        for (const int x : {rail_.right, sidebar_.right}) fill(dc, RECT{x-stroke,0,x,h}, line);
+        const int cy = (searchBox_.top + searchBox_.bottom) / 2;
+        const int logoX = slim_ ? (rail_.right - u(28)) / 2 : (rail_.right < u(175) ? u(15) : u(25));
+        DrawIconEx(dc, logoX, cy - u(14), icon_, u(28), u(28), 0, nullptr, DI_NORMAL);
+        if (!slim_) drawText(dc, wordmark_, ink, L"CopiPop", RECT{logoX + u(39), 0, rail_.right - u(4), 2 * cy});
+        if (favoritesOnly_) {
+            const int x = rail_.right < u(175) ? u(12) : u(17);
+            fill(dc, RECT{x,footerTop_,rail_.right-x,footerTop_+stroke}, line);
+            if (!folded_) {
+                fill(dc, RECT{x,groupTop_,rail_.right-x,groupTop_+stroke}, line);
+                drawText(dc, small_, muted, L"收藏分组", RECT{x+u(6),groupTop_+u(12),rail_.right-u(46),groupTop_+u(44)});
+            }
+        }
+        if (searching_) {
+            rounded(dc, searchBox_, u(16), panel, GetFocus() == search_ ? accent : line);
+            drawText(dc, glyph_, muted, L"\uE721", RECT{searchBox_.left,searchBox_.top,
+                searchBox_.left+u(34),searchBox_.bottom}, centered);
+        } else {
+            const bool filtered = typeFilter_ || timeFilter_ || !sourceFilter_.empty();
+            std::wstring label = !folder_.empty() ? std::filesystem::path(folder_).filename().wstring() :
+                rootOnly_ ? L"未分组" : favoritesOnly_ ? L"全部收藏" : L"历史记录";
+            const bool narrow = listBox_.right - listBox_.left < u(265);
+            const auto face = narrow ? strong_ : section_;
+            const auto count = std::to_wstring(visible_.size());
+            SIZE size{};
+            const auto old = SelectObject(dc, face);
+            GetTextExtentPoint32W(dc, label.c_str(), static_cast<int>(label.size()), &size);
+            SelectObject(dc, old);
+            const int x = listBox_.left + u(narrow ? 4 : 11);
+            const int badgeWidth = u(15 + static_cast<int>(count.size()) * 8);
+            const int end = (std::min)(x + static_cast<int>(size.cx) + u(2),
+                static_cast<int>(listBox_.right) - u(IsWindowVisible(filters_) ? 122 : 85) - badgeWidth);
+            drawText(dc, face, ink, label, RECT{x,0,end,2*cy});
+            const RECT tag{end+u(7),cy-u(11),end+u(7)+badgeWidth,cy+u(12)};
+            rounded(dc, tag, u(10), filtered ? tabTrack : background, filtered ? tabTrack : background);
+            drawText(dc, small_, filtered ? selectedInk : muted, count, tag, centered);
+        }
+        if (visible_.empty()) {
+            RECT textArea = listBox_;
+            InflateRect(&textArea, -u(13), -u(12));
+            const auto help = hasQuery_ || !activeFilters_.empty() ? L"没有匹配项" :
+                favoritesOnly_ ? L"暂无收藏" : L"暂无记录";
+            drawText(dc, font_, muted, help, textArea, DT_CENTER | DT_WORDBREAK | DT_NOPREFIX);
+        }
     }
-    rounded(dc, imageBox_, u(14), panel, line);
-    drawText(dc, strong_, ink, previewTitle_, RECT{imageBox_.left, imageBox_.bottom + u(11),
-        imageBox_.right - u(44), imageBox_.bottom + u(35)});
-    drawText(dc, small_, muted, previewDetails_, RECT{imageBox_.left, imageBox_.bottom + u(37),
-        imageBox_.right, imageBox_.bottom + u(56)});
+    if (expanded_ && emptyHint_.empty()) {
+        drawText(dc, strong_, ink, previewTitle_, RECT{left,u(6),bounds.right-u(380),u(40)});
+    } else if (emptyHint_.empty()) {
+        const int titleY = u(compact ? 57 : 73);
+        const bool narrow = right - left < u(380);
+        drawText(dc, narrow ? strong_ : heading_, ink, previewTitle_,
+            RECT{left,titleY-u(19),right-u(111),titleY+u(19)});
+        if (!previewDetails_.empty() && (feedbackText_.empty() || right-left >= u(480))) {
+            const int y = titleY + u(compact ? 29 : 37);
+            if (previewKind_ == Kind::Files) drawFolder(dc, left+u(10), y, muted);
+            else drawText(dc, glyph_, muted, badgeFor(previewKind_).glyph,
+                RECT{left,y-u(11),left+u(21),y+u(11)}, centered);
+            drawText(dc, small_, muted, previewDetails_, RECT{left+u(27),y-u(11),right,y+u(11)});
+        }
+    }
+    fill(dc, RECT{left, footerTop_, right, footerTop_+stroke}, line);
     if (image_) {
         BITMAP bitmap{};
         if (GetObjectW(image_, sizeof(bitmap), &bitmap) == sizeof(bitmap)) {
             HDC source = CreateCompatibleDC(dc);
             if (source) {
                 auto original = SelectObject(source, image_);
-                BitBlt(dc, imageBox_.left + ((imageBox_.right - imageBox_.left) - bitmap.bmWidth) / 2,
-                       imageBox_.top + ((imageBox_.bottom - imageBox_.top) - bitmap.bmHeight) / 2,
-                       bitmap.bmWidth, bitmap.bmHeight, source, 0, 0, SRCCOPY);
+                const auto scale = (std::min)({1.0, double(right - left) / bitmap.bmWidth,
+                    double(imageBox_.bottom - imageBox_.top) / bitmap.bmHeight});
+                const int width = std::max(1, static_cast<int>(bitmap.bmWidth * scale + 0.5));
+                const int height = std::max(1, static_cast<int>(bitmap.bmHeight * scale + 0.5));
+                const int x = left + (right - left - width) / 2;
+                const int y = imageBox_.top + (imageBox_.bottom - imageBox_.top - height) / 2;
+                const auto radius = std::min({u(paneDiameter), width / 4, height / 4});
+                const int saved = SaveDC(dc);
+                if (saved && radius > 1) clipRounded(dc, x, y, width, height, radius);
+                SetStretchBltMode(dc, HALFTONE);
+                SetBrushOrgEx(dc, 0, 0, nullptr);
+                StretchBlt(dc, x, y, width, height, source, 0, 0, bitmap.bmWidth, bitmap.bmHeight, SRCCOPY);
+                if (saved) RestoreDC(dc, saved);
                 SelectObject(source, original);
                 DeleteDC(source);
             }
         }
+    } else if (!emptyHint_.empty()) {
+        const int mid = (imageBox_.top + imageBox_.bottom) / 2;
+        drawText(dc, tileFont_, muted, hasQuery_ ? L"\uE721" : favoritesOnly_ ? L"\uE734" : L"\uE8C8",
+            RECT{left, mid-u(67), right, mid-u(38)}, centered);
+        drawText(dc, heading_, ink, previewTitle_, RECT{left, mid-u(32), right, mid+u(2)}, centered);
+        drawText(dc, small_, muted, emptyHint_, RECT{left, mid+u(10), right, mid+u(69)},
+            DT_CENTER | DT_WORDBREAK | DT_NOPREFIX);
+    } else if (GetFocus() == body_ || (markdown_ && GetFocus() == markdown_)) {
+        RECT frame = imageBox_;
+        InflateRect(&frame, u(6), u(5));
+        rounded(dc, frame, u(fieldDiameter), panel, accent);
     }
-    EndPaint(window_, &paint);
+}
+
+void App::drawFolder(HDC dc, int x, int y, COLORREF color, bool add) const {
+    // Use the same outline in the group tree, the add button and file rows.
+    POINT path[] = {{8,0},{8,-3},{7,-4},{0,-4},{-2,-6},{-7,-6},{-8,-5},
+                    {-8,5},{-7,6},{add ? 0 : 7,6},{8,5},{8,0}};
+    for (auto& pt : path) { pt.x = x + u(pt.x); pt.y = y + u(pt.y); }
+    const auto pen = CreatePen(PS_SOLID, u(1), color);
+    if (!pen) return;
+    const auto old = SelectObject(dc, pen);
+    Polyline(dc, path, static_cast<int>(std::size(path)) - (add ? 2 : 0));
+    if (add) {
+        const POINT horizontal[] = {{x+u(3),y+u(6)}, {x+u(12),y+u(6)}};
+        const POINT vertical[] = {{x+u(7),y+u(2)}, {x+u(7),y+u(11)}};
+        Polyline(dc, horizontal, 2);
+        Polyline(dc, vertical, 2);
+    }
+    SelectObject(dc, old);
+    DeleteObject(pen);
 }
 
 bool App::drawItem(const DRAWITEMSTRUCT& item) {
     HDC dc = item.hDC;
     RECT r = item.rcItem;
     if (item.CtlType == ODT_BUTTON) {
-        const bool primary = item.CtlID == pasteId;
-        const bool upgrade = item.CtlID == upgradeId;
-        const bool tab = item.CtlID == historyId || item.CtlID == favoritesId;
-        const bool activeTab = tab && favoritesOnly_ == (item.CtlID == favoritesId);
+        const auto id = item.CtlID;
+        const bool active = favoritesOnly_ == (id == favoritesId);
         const bool disabled = (item.itemState & ODS_DISABLED) != 0;
         const bool pressed = (item.itemState & ODS_SELECTED) != 0;
-        const auto backdrop = tab ? tabTrack : (primary || item.CtlID == pinId ? brand::preview : background);
-        fill(dc, r, backdrop);
-        const auto color = disabled ? backdrop : upgrade ? (pressed ? apricotPressed : apricot) :
-            primary ? (pressed ? RGB(12, 38, 66) : accent) : pressed ? selected : panel;
-        if (!disabled && (activeTab || !tab || pressed) && (item.CtlID != moreId || pressed))
-            rounded(dc, r, u(8), color, (primary || upgrade) ? color : line);
-        auto label = controlText(item.hwndItem);
-        if (item.CtlID == moreId) label = L"···";
-        if (item.CtlID == pinId) label = label == L"取消收藏" ? L"★" : L"☆";
-        drawText(dc, activeTab || primary ? strong_ : font_, disabled || (tab && !activeTab) ? muted :
-            (primary ? panel : ink), label, r, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
+        POINT pointer{};
+        GetCursorPos(&pointer);
+        ScreenToClient(item.hwndItem, &pointer);
+        const bool hover = !disabled && PtInRect(&r, pointer);
+        const int mid = (r.left + r.right) / 2;
+        if (id == historyId || id == favoritesId) {
+            fill(dc, r, background);
+            if (active || pressed || hover) {
+                const auto color = pressed ? selectedInk : active ? accent : tabTrack;
+                rounded(dc, r, u(18), color, color);
+            }
+            const COLORREF tone = active || pressed ? panel : ink;
+            const auto text = id == historyId ? L"历史" : L"收藏";
+            const auto icon = id == historyId ? L"\uE81C" : active ? L"\uE735" : L"\uE734";
+            if (slim_) {
+                drawText(dc, tileFont_, tone, icon, RECT{0,u(7),r.right,u(34)}, centered);
+                drawText(dc, active ? strong_ : font_, tone, text, RECT{0,u(32),r.right,r.bottom-u(4)}, centered);
+            } else {
+                drawText(dc, glyph_, tone, icon, RECT{u(13),0,u(35),r.bottom}, centered);
+                drawText(dc, active ? strong_ : rowFont_, tone, text, RECT{u(45),0,r.right-u(42),r.bottom});
+                const auto count = id == historyId ? store_.items().size() : pinnedCount_;
+                drawText(dc, small_, active || pressed ? panel : muted, std::to_wstring(count),
+                    RECT{r.right-u(50),0,r.right-u(13),r.bottom}, DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+            }
+        } else if (id == toggleGroupsId || id == addGroupId || id == optionsId) {
+            fill(dc, r, background);
+            const auto tone = hover || pressed ? accent : muted;
+            if (id == addGroupId) {
+                if (hover || pressed) rounded(dc, r, u(12), tabTrack, tabTrack);
+                drawFolder(dc, mid-u(2), r.bottom/2-u(2), tone, true);
+            } else {
+                const int cx = slim_ ? mid : u(21);
+                const int cy = slim_ ? (r.bottom / 2 - u(10)) : r.bottom / 2;
+                const auto label = id == optionsId ? (slim_ ? L"选项" : L"更多选项") : slim_ ? L"分组" : L"收起分组";
+                if (id == optionsId) drawText(dc, glyph_, tone, L"\uE713",
+                    RECT{cx-u(11),cy-u(11),cx+u(11),cy+u(11)}, centered);
+                else {
+                    // A panel with its own directional arrow, independent of the overflow menu.
+                    rounded(dc, RECT{cx-u(8),cy-u(8),cx+u(9),cy+u(8)}, u(5), background, tone);
+                    fill(dc, RECT{cx-u(3),cy-u(7),cx-u(3)+(std::max)(1,u(1)),cy+u(7)}, tone);
+                    drawText(dc, glyphSmall_, tone, slim_ ? L"\uE76C" : L"\uE76B",
+                        RECT{cx-u(3),cy-u(7),cx+u(9),cy+u(7)}, centered);
+                }
+                if (slim_) drawText(dc, small_, tone, label, RECT{0,cy+u(9),r.right,cy+u(30)}, centered);
+                else drawText(dc, font_, tone, label, RECT{u(40),0,r.right,r.bottom});
+            }
+        } else if (id == filterSummaryId) {
+            fill(dc, r, panel);
+            rounded(dc, r, u(fieldDiameter), hover || pressed ? tabTrack : selected, selected);
+            drawText(dc, small_, selectedInk, activeFilters_, RECT{u(10),0,r.right-u(32),r.bottom});
+            drawText(dc, glyphSmall_, selectedInk, L"\uE8BB", RECT{r.right-u(31),0,r.right-u(4),r.bottom}, centered);
+        } else if (id == pasteId || id == copyId || id == queueId || id == upgradeId || id == emptyActionId) {
+            fill(dc, r, panel);
+            const bool secondary = id == copyId || id == queueId;
+            const auto color = disabled ? background : id == upgradeId ? (pressed ? apricotPressed : apricot)
+                : secondary ? (pressed ? tabTrack : hover ? background : panel)
+                : pressed ? selectedInk : hover ? accentHover : accent;
+            rounded(dc, r, u(buttonDiameter), color, secondary ? (hover ? accent : outline) : color);
+            const auto textColor = disabled ? muted : secondary || id == upgradeId ? ink : panel;
+            if (id == pasteId && !multiple_) {
+                drawText(dc, strong_, textColor, L"粘贴", RECT{mid-u(33),0,mid+u(5),r.bottom}, centered);
+                drawText(dc, glyphSmall_, textColor, L"\uE751", RECT{mid+u(10),0,mid+u(32),r.bottom}, centered);
+            } else if (secondary) {
+                drawText(dc, glyph_, textColor, id == queueId ? L"\uE8FD" : L"\uE8C8",
+                         RECT{mid-u(30),0,mid-u(6),r.bottom}, centered);
+                drawText(dc, font_, textColor, id == queueId ? L"队列" : L"复制",
+                         RECT{mid,0,mid+u(32),r.bottom}, centered);
+            } else drawText(dc, strong_, textColor, controlText(item.hwndItem), r, centered);
+        } else {
+            fill(dc, r, panel);
+            if (pressed || hover) {
+                const auto color = id == closeId ? RGB(206,50,58) : pressed ? tabTrack : background;
+                rounded(dc, r, u(12), color, color);
+            }
+            auto color = id == closeId && hover ? panel : hover ? accent : muted;
+            const wchar_t* symbol = L"\uE712";
+            switch (id) {
+            case filtersId:
+                symbol = L"\uE71C";
+                if (!activeFilters_.empty()) color = accent;
+                break;
+            case searchMenuId: symbol = L"\uE721"; break;
+            case closeSearchId: symbol = L"\uE8BB"; break;
+            case newMarkdownId: symbol = L"\uE710"; break;
+            case editId: symbol = L"\uE70F"; break;
+            case pinId:
+                if (controlText(item.hwndItem) == L"取消收藏") { symbol = L"\uE735"; color = gold; }
+                else symbol = L"\uE734";
+                break;
+            case expandId: symbol = expanded_ ? L"\uE73F" : L"\uE740"; break;
+            case minimizeId: symbol = L"\uE921"; break;
+            case maximizeId: symbol = IsZoomed(window_) ? L"\uE923" : L"\uE922"; break;
+            case closeId: symbol = L"\uE8BB"; break;
+            }
+            const bool smallIcon = id == minimizeId || id == maximizeId || id == closeId || id == closeSearchId;
+            drawText(dc, smallIcon ? glyphSmall_ : glyph_, color, symbol, r, centered);
+        }
     } else if (item.CtlID == listId) {
         if (historyViewport_.rowOffset) {
-            // Selection can trigger a native draw before the pixel-aligned paint.
             InvalidateRect(list_, nullptr, FALSE);
             return true;
         }
         drawHistoryRow(dc, r, item.itemID, (item.itemState & ODS_SELECTED) != 0);
-    } else {
-        return false;
-    }
-    if ((item.itemState & ODS_FOCUS) && (item.CtlID != listId || !(item.itemState & ODS_SELECTED))) {
-        r = item.rcItem;
-        InflateRect(&r, -2, -2);
-        DrawFocusRect(dc, &r);
+        if (!IsRectEmpty(&scrollThumb_)) InvalidateRect(list_, &scrollThumb_, FALSE);
+    } else return false;
+    if ((item.itemState & ODS_FOCUS) && !(item.itemState & ODS_NOFOCUSRECT) &&
+        (item.CtlID != listId || !(item.itemState & ODS_SELECTED))) {
+        const bool primary = item.CtlID == pasteId || item.CtlID == emptyActionId ||
+            item.CtlID == static_cast<UINT>(favoritesOnly_ ? favoritesId : historyId);
+        ui::focusRing(dc, r, u(2), u(12), primary ? panel : accent);
     }
     return true;
 }
 
 void App::drawHistoryRow(HDC dc, const RECT& area, size_t index, bool highlighted) {
     fill(dc, area, panel);
-    if (index < visible_.size()) {
-        const auto& row = visible_[index];
-        RECT card = area;
-        InflateRect(&card, -1, -1);
-        if (highlighted) rounded(dc, card, u(9), selected, line);
-        const int middle = (area.top + area.bottom) / 2, right = area.right - u(10);
-        const RECT badge{area.left + u(11), middle - u(14), area.left + u(39), middle + u(14)};
-        rounded(dc, badge, u(7), tabTrack, tabTrack);
-        drawText(dc, small_, muted, std::wstring_view(row.kind).substr(0, 1), badge,
-            DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
-        int timeLeft = right - u(91);
-        drawText(dc, small_, muted, row.copied, RECT{timeLeft, area.top, right, area.bottom},
-            DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_NOPREFIX);
-        if (row.pinned) {
-            drawText(dc, small_, accent, L"★", RECT{timeLeft - u(18), area.top, timeLeft, area.bottom});
-            timeLeft -= u(20);
-        }
-        const int left = area.left + u(49), titleBottom = middle + u(1);
-        drawText(dc, strong_, ink, row.title, RECT{left, area.top + u(7), timeLeft, titleBottom});
-        drawText(dc, small_, muted, row.kind, RECT{left, titleBottom, timeLeft, area.bottom - u(7)});
+    if (index >= visible_.size()) return;
+    const auto& row = visible_[index];
+    const bool scrolling = static_cast<int>(visible_.size()) * u(historyRowHeight) > listBox_.bottom - listBox_.top;
+    RECT card = area;
+    InflateRect(&card, 0, -u(2));
+    if (scrolling) card.right -= u(6);
+    const int middle = (area.top + area.bottom) / 2;
+    if (highlighted) {
+        rounded(dc, card, u(22), selected, selected);
+        rounded(dc, RECT{card.left,middle-u(12),card.left+u(3),middle+u(12)}, u(3), accent, accent);
     }
-    if (!highlighted) fill(dc, RECT{area.left + u(10), area.bottom - 1, area.right - u(10), area.bottom}, line);
+    const bool narrow = card.right - card.left < u(252);
+    const int size = u(thumbnailSize);
+    const int x = area.left + u(narrow ? 9 : 13), y = middle - size / 2;
+    const RECT tile{x, y, x + size, y + size};
+    bool image = false;
+    if (row.kind == Kind::Image) {
+        const int saved = SaveDC(dc);
+        if (saved) {
+            clipRounded(dc, x, y, size, size, u(20));
+            image = thumbnails_.draw(dc, tile, row.id);
+            RestoreDC(dc, saved);
+        }
+    }
+    if (!image) {
+        const auto surface = highlighted ? accent : row.badge.background;
+        rounded(dc, tile, u(20), surface, surface);
+        if (row.kind == Kind::Files) drawFolder(dc, x+size/2, middle, highlighted ? panel : row.badge.foreground);
+        else drawText(dc, row.badge.icon ? tileFont_ : strong_, highlighted ? panel : row.badge.foreground,
+            row.badge.glyph, tile, centered);
+    }
+    int right = card.right - u(10);
+    if (row.pinned && !favoritesOnly_) {
+        drawText(dc, glyphSmall_, gold, L"\uE735", RECT{right-u(19),area.top,right,area.bottom}, centered);
+        right -= u(22);
+    } else if (highlighted && !narrow) {
+        drawText(dc, glyphSmall_, ink, L"\uE76C", RECT{right-u(20),area.top,right,area.bottom}, centered);
+        right -= u(22);
+    }
+    const int left = tile.right + u(narrow ? 9 : 13);
+    drawText(dc, highlighted ? strong_ : rowFont_, highlighted ? selectedInk : ink,
+        row.title, RECT{left,middle-u(23),right,middle});
+    drawText(dc, small_, highlighted ? selectedMuted : muted, row.subtitle, RECT{left,middle+u(3),right,middle+u(24)});
+}
+
+// Keep native selection and keyboard navigation. Only the scrollbar is custom.
+void App::paintScrollThumb(HDC dc, const RECT& bounds) {
+    const int page = bounds.bottom, row = u(historyRowHeight);
+    const int total = static_cast<int>(visible_.size()) * row;
+    if (page <= 0 || page >= total) {
+        scrollThumb_ = {};
+        return;
+    }
+    const int height = std::clamp(MulDiv(page, page, total), (std::min)(page, u(29)), page);
+    const int top = static_cast<int>(SendMessageW(list_, LB_GETTOPINDEX, 0, 0)) * row + historyViewport_.rowOffset;
+    const int y = MulDiv((std::min)(top, total - page), page - height, total - page);
+    scrollThumb_ = RECT{bounds.right - u(4),y,bounds.right,y+height};
+    const auto color = thumbGrab_ < 0 ? RGB(203,208,215) : muted;
+    rounded(dc, scrollThumb_, u(4), color, color);
+}
+
+void App::scrollToPointer(int y) {
+    RECT bounds{};
+    GetClientRect(list_, &bounds);
+    const int page = bounds.bottom;
+    const int track = page - (scrollThumb_.bottom - scrollThumb_.top);
+    const int row = u(historyRowHeight), limit = static_cast<int>(visible_.size()) * row - page;
+    if (limit <= 0 || track <= 0) return;
+    const int pos = MulDiv(std::clamp(y - thumbGrab_, 0, track), limit, track);
+    historyViewport_.rowOffset = pos % row;
+    SendMessageW(list_, LB_SETTOPINDEX, pos / row, 0);
+    InvalidateRect(list_, nullptr, FALSE);
+}
+
+int App::hitRow(POINT pt) const {
+    RECT bounds{};
+    GetClientRect(list_, &bounds);
+    if (!PtInRect(&bounds, pt)) return -1;
+    const auto top = static_cast<int>(SendMessageW(list_, LB_GETTOPINDEX, 0, 0));
+    const auto index = top + (pt.y + historyViewport_.rowOffset) / u(historyRowHeight);
+    return index >= 0 && static_cast<size_t>(index) < visible_.size() ? index : -1;
+}
+
+void App::selectRow(int index) {
+    if (index < 0 || static_cast<size_t>(index) >= visible_.size()) return;
+    SendMessageW(list_, LB_SETSEL, FALSE, -1);
+    SendMessageW(list_, LB_SETCARETINDEX, index, FALSE);
+    SendMessageW(list_, LB_SETANCHORINDEX, index, 0);
+    SendMessageW(list_, LB_SETSEL, TRUE, index);
+    preview();
 }
 
 LRESULT CALLBACK App::historyProc(HWND list, UINT message, WPARAM wParam, LPARAM lParam,
@@ -537,13 +1070,81 @@ LRESULT CALLBACK App::historyProc(HWND list, UINT message, WPARAM wParam, LPARAM
         if (app.scrollHistory(wParam)) return 0;
         app.alignHistory();
         break;
+    case WM_PRINTCLIENT:
+        if (wParam) app.paintHistory(reinterpret_cast<HDC>(wParam));
+        return 0;
     case WM_PAINT:
         app.paintHistory();
         return 0;
     case WM_ERASEBKGND:
         return 1;
+    case WM_MOUSEMOVE:
+        if (app.thumbGrab_ >= 0) {
+            app.scrollToPointer(GET_Y_LPARAM(lParam));
+            return 0;
+        }
+        break;
+    case WM_LBUTTONUP:
+        if (app.thumbGrab_ >= 0) {
+            ReleaseCapture();
+            return 0;
+        }
+        break;
+    case WM_CAPTURECHANGED:
+        if (app.thumbGrab_ >= 0) {
+            app.thumbGrab_ = -1;
+            InvalidateRect(list, nullptr, FALSE);
+        }
+        break;
     case WM_LBUTTONDOWN:
     case WM_LBUTTONDBLCLK:
+        if (!IsRectEmpty(&app.scrollThumb_) && GET_X_LPARAM(lParam) >= app.scrollThumb_.left - app.u(3)) {
+            const auto& thumb = app.scrollThumb_;
+            const int y = GET_Y_LPARAM(lParam);
+            app.thumbGrab_ = (y >= thumb.top && y < thumb.bottom) ? y - thumb.top : (thumb.bottom - thumb.top) / 2;
+            SetCapture(list);
+            app.scrollToPointer(y);
+            return 0;
+        }
+        if (message == WM_LBUTTONDBLCLK) {
+            const auto index = app.hitRow({GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)});
+            if (!app.busy_ && index >= 0) {
+                if (app.favoritesOnly_) app.copyClip(app.visible_[index].id, true);
+                else {
+                    if (SendMessageW(list, LB_GETSEL, index, 0) <= 0) app.selectRow(index);
+                    app.pasteSelection(false, false);
+                }
+            }
+            return 0;
+        }
+        if (app.hitRow({GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)}) < 0) return 0;
+        if (message == WM_LBUTTONDOWN && app.favoritesOnly_ && !app.folded_ && !app.busy_ &&
+            !(wParam & (MK_CONTROL | MK_SHIFT))) {
+            POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            app.alignHistory(pt.y);
+            const auto hit = SendMessageW(list, LB_ITEMFROMPOINT, 0, lParam);
+            const int index = LOWORD(hit);
+            RECT row{};
+            if (!HIWORD(hit) && static_cast<size_t>(index) < app.visible_.size() &&
+                SendMessageW(list, LB_GETITEMRECT, index, reinterpret_cast<LPARAM>(&row)) != LB_ERR && PtInRect(&row, pt)) {
+                SetFocus(list);
+                if (SendMessageW(list, LB_GETSEL, index, 0) <= 0) {
+                    SendMessageW(list, LB_SETSEL, FALSE, -1);
+                    SendMessageW(list, LB_SETSEL, TRUE, index);
+                }
+                SendMessageW(list, LB_SETCARETINDEX, index, FALSE);
+                SendMessageW(list, LB_SETANCHORINDEX, index, 0);
+                app.preview();
+                MapWindowPoints(list, app.window_, &pt, 1);
+                auto& drag = app.groupDrag_.emplace();
+                drag.start = pt;
+                drag.row = index;
+                drag.clips = app.selectedIds();
+                SetCapture(app.window_);
+                return 0;
+            }
+        }
+        [[fallthrough]];
     case WM_RBUTTONDOWN:
         app.alignHistory(GET_Y_LPARAM(lParam));
         break;
@@ -599,9 +1200,10 @@ bool App::scrollHistory(WPARAM wParam) {
     return true;
 }
 
-void App::paintHistory() {
+void App::paintHistory(HDC print) {
+    thumbnails_.collect();
     PAINTSTRUCT paint{};
-    HDC target = BeginPaint(list_, &paint);
+    HDC target = print ? print : BeginPaint(list_, &paint);
     RECT bounds{};
     GetClientRect(list_, &bounds);
     auto& viewport = historyViewport_;
@@ -621,18 +1223,22 @@ void App::paintHistory() {
     const int rowHeight = u(historyRowHeight);
     const int top = static_cast<int>(SendMessageW(list_, LB_GETTOPINDEX, 0, 0));
     const auto caret = GetFocus() == list_ ? SendMessageW(list_, LB_GETCARETINDEX, 0, 0) : -1;
+    std::vector<uint64_t> visibleImages;
     for (int index = top, y = -viewport.rowOffset;
          index < static_cast<int>(visible_.size()) && y < bounds.bottom; ++index, y += rowHeight) {
         RECT area{0, y, bounds.right, y + rowHeight};
         const bool highlighted = SendMessageW(list_, LB_GETSEL, index, 0) > 0;
         drawHistoryRow(dc, area, static_cast<size_t>(index), highlighted);
-        if (index == caret && !highlighted) {
-            InflateRect(&area, -2, -2);
-            DrawFocusRect(dc, &area);
+        if (visible_[index].kind == Kind::Image) visibleImages.push_back(visible_[index].id);
+        if (index == caret && !(SendMessageW(list_, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS)) {
+            if (static_cast<int>(visible_.size()) * rowHeight > bounds.bottom) area.right -= u(7);
+            ui::focusRing(dc, area, u(1), u(18), accent);
         }
     }
+    paintScrollThumb(dc, bounds);
     if (viewport.buffer) BitBlt(target, 0, 0, bounds.right, bounds.bottom, viewport.buffer, 0, 0, SRCCOPY);
-    EndPaint(list_, &paint);
+    if (!print) EndPaint(list_, &paint);
+    thumbnails_.request(window_, thumbnailsReadyMessage, u(thumbnailSize), visibleImages);
 }
 
 void App::alignHistory(int pointerY) {
@@ -664,32 +1270,39 @@ void App::notifyTray(bool add) {
     Shell_NotifyIconW(NIM_ADD, &tray_);
 }
 
-void App::status(std::wstring value) {
-    SetWindowTextW(feedback_, value.c_str());
-    ShowWindow(feedback_, value.empty() ? SW_HIDE : SW_SHOWNA);
+void App::status(std::wstring value, bool problem) {
+    KillTimer(window_, feedbackTimer);
+    if (!value.empty()) SetTimer(window_, feedbackTimer, problem ? 8500 : 5000, nullptr);
+    if (feedbackText_ == value && feedbackProblem_ == problem) return;
+    feedbackText_ = std::move(value);
+    feedbackProblem_ = problem;
+    SetWindowTextW(feedback_, feedbackText_.c_str());
+    ui::tip(tips_, feedback_, feedbackText_.c_str(), true);
+    ShowWindow(feedback_, feedbackText_.empty() ? SW_HIDE : SW_SHOWNA);
+    if (!IsIconic(window_) && IsWindowVisible(window_)) {
+        layout();
+        preview();
+    }
+    if (!feedbackText_.empty()) NotifyWinEvent(EVENT_OBJECT_LIVEREGIONCHANGED, feedback_, OBJID_CLIENT, CHILDID_SELF);
 }
 
 const Clip* App::find(uint64_t id) const {
-    const auto& items = store_.items();
-    const auto it = std::find_if(items.begin(), items.end(), [id](const Clip& item) { return item.id == id; });
-    return it == items.end() ? nullptr : &*it;
+    return store_.find(id);
 }
 
 uint64_t App::current() const {
     auto index = SendMessageW(list_, LB_GETCARETINDEX, 0, 0);
-    if (index >= 0 && SendMessageW(list_, LB_GETSEL, index, 0) <= 0) {
+    if (index < 0 || SendMessageW(list_, LB_GETSEL, index, 0) <= 0) {
         int first = -1;
-        if (SendMessageW(list_, LB_GETSELITEMS, 1, reinterpret_cast<LPARAM>(&first)) > 0) index = first;
+        if (SendMessageW(list_, LB_GETSELITEMS, 1, reinterpret_cast<LPARAM>(&first)) != 1) return 0;
+        index = first;
     }
     return index >= 0 && static_cast<size_t>(index) < visible_.size() ? visible_[static_cast<size_t>(index)].id : 0;
 }
 
 std::vector<uint64_t> App::selectedIds() const {
     const auto count = SendMessageW(list_, LB_GETSELCOUNT, 0, 0);
-    if (count <= 0) {
-        const auto id = current();
-        return id ? std::vector<uint64_t>{id} : std::vector<uint64_t>{};
-    }
+    if (count <= 0) return {};
     std::vector<int> indices(static_cast<size_t>(count));
     const auto read = SendMessageW(list_, LB_GETSELITEMS, count, reinterpret_cast<LPARAM>(indices.data()));
     std::vector<uint64_t> ids;
@@ -700,8 +1313,173 @@ std::vector<uint64_t> App::selectedIds() const {
     return ids;
 }
 
+void App::refreshTree() {
+    if (!favoritesOnly_ || folded_ || expanded_ || groupDrag_) return;
+    tree_.refresh(store_.groups(), store_.items(), rootOnly_ ? GroupTree::rootOnly : folder_);
+    SetWindowTextW(addGroup_, folder_.empty() ? L"新建分组" : L"添加子分类");
+    ui::tip(tips_, addGroup_, folder_.empty() ? L"新建分组" : L"添加子分类", true);
+}
+
+LRESULT App::treeNotify(const NMHDR& header) {
+    if (header.code == NM_CUSTOMDRAW) {
+        const auto& paint = reinterpret_cast<const NMTVCUSTOMDRAW&>(header).nmcd;
+        if (paint.dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
+        if (paint.dwDrawStage != CDDS_ITEMPREPAINT) return CDRF_DODEFAULT;
+        const auto node = reinterpret_cast<HTREEITEM>(paint.dwItemSpec);
+        const auto* row = tree_.row(node);
+        if (!row) return CDRF_DODEFAULT;
+        RECT area{}, label{};
+        GetClientRect(tree_.window, &area);
+        if (!TreeView_GetItemRect(tree_.window, node, &label, TRUE)) return CDRF_DODEFAULT;
+        area.top = label.top + u(2);
+        area.bottom = label.bottom - u(2);
+        HDC dc = paint.hdc;
+        const bool active = TreeView_GetSelection(tree_.window) == node;
+        const bool drop = TreeView_GetDropHilight(tree_.window) == node;
+        const auto tone = drop ? panel : active ? selectedInk : ink;
+        fill(dc, area, background);
+        if (active || drop) rounded(dc, area, u(12), drop ? accent : tabTrack, drop ? accent : tabTrack);
+        if (active && !drop && GetFocus() == tree_.window)
+            ui::focusRing(dc, area, u(1), u(12), accent);
+        const int indent = TreeView_GetIndent(tree_.window);
+        const int x = (std::min)(static_cast<int>(label.left), static_cast<int>(area.right)-u(72));
+        if (TreeView_GetChild(tree_.window, node)) {
+            const bool open = (TreeView_GetItemState(tree_.window, node, TVIS_EXPANDED) & TVIS_EXPANDED) != 0;
+            drawText(dc, glyphSmall_, tone, open ? L"\uE70D" : L"\uE76C",
+                     RECT{x-indent,area.top,x,area.bottom}, centered);
+        }
+        const bool nested = TreeView_GetParent(tree_.window, node) != nullptr;
+        const bool compact = nested || area.right - x < u(122);
+        if (nested && !TreeView_GetChild(tree_.window, node) && !active && !drop) {
+            const int guide = x - indent + u(4);
+            fill(dc, RECT{guide,label.top,guide+(std::max)(1,u(1)),label.bottom}, RGB(213,225,245));
+        } else if (!compact) {
+            const auto iconColor = drop ? panel : active ? selectedInk : muted;
+            if (row->key.empty() || row->key == GroupTree::rootOnly)
+                drawText(dc, glyph_, iconColor, row->key.empty() ? L"\uE734" : L"\uE8FD",
+                         RECT{x,area.top,x+u(19),area.bottom}, centered);
+            else drawFolder(dc, x+u(9), (area.top+area.bottom)/2, iconColor);
+        }
+        const int countWidth = u(row->count >= 1000 ? 42 : row->count >= 100 ? 34 : 26);
+        drawText(dc, active ? strong_ : font_, tone, row->label,
+                 RECT{x+u(compact ? 2 : 23), area.top, area.right-countWidth-u(3), area.bottom});
+        drawText(dc, small_, drop ? panel : active ? selectedInk : muted, std::to_wstring(row->count),
+                 RECT{area.right-countWidth, area.top, area.right-u(5), area.bottom},
+                 DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+        return CDRF_SKIPDEFAULT;
+    }
+    if (tree_.rebuilding || !favoritesOnly_ || busy_) return 0;
+    if (header.code == TVN_SELCHANGEDW || header.code == TVN_BEGINDRAGW) {
+        const auto& info = reinterpret_cast<const NMTREEVIEWW&>(header);
+        const auto* item = tree_.row(info.itemNew.hItem);
+        if (!item) return 0;
+        if (header.code == TVN_BEGINDRAGW) {
+            if (item->key.empty() || item->key == GroupTree::rootOnly) return 0;
+            auto& drag = groupDrag_.emplace();
+            drag.group = item->key;
+            drag.active = true;
+            SetCapture(window_);
+            return 0;
+        }
+        rootOnly_ = item->key == GroupTree::rootOnly;
+        folder_ = rootOnly_ ? L"" : item->key;
+        rebuildList();
+    }
+    return 0;
+}
+
+void App::groupMenu(POINT screen) {
+    auto node = TreeView_GetSelection(tree_.window);
+    if (screen.x == -1 && screen.y == -1) {
+        RECT box{};
+        if (!node || !TreeView_GetItemRect(tree_.window, node, &box, TRUE)) return;
+        screen = {box.left,box.bottom};
+        ClientToScreen(tree_.window, &screen);
+    } else {
+        POINT pt = screen;
+        ScreenToClient(tree_.window, &pt);
+        node = tree_.hit(pt);
+        if (node) TreeView_SelectItem(tree_.window, node);
+    }
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    AppendMenuW(menu, MF_STRING, createGroupId, L"新建顶级分组…");
+    if (node && !folder_.empty()) {
+        AppendMenuW(menu, MF_STRING, childGroupId, L"添加子分类…");
+        AppendMenuW(menu, MF_STRING, renameGroupId, L"重命名分组…");
+        AppendMenuW(menu, MF_STRING, deleteGroupId, L"删除分组…");
+    }
+    busy_ = true;
+    const int command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+        screen.x, screen.y, 0, window_, nullptr);
+    busy_ = false;
+    DestroyMenu(menu);
+    if (command) doCommand(command);
+}
+
+void App::endGroupDrag() {
+    groupDrag_.reset();
+    KillTimer(window_, dragTimer);
+    TreeView_SelectDropTarget(tree_.window, nullptr);
+    if (GetCapture() == window_) ReleaseCapture();
+    SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+}
+
+void App::trackGroupDrag(POINT point, bool release) {
+    if (!groupDrag_) return;
+    auto& drag = *groupDrag_;
+    if (!drag.active && (abs(point.x - drag.start.x) >= GetSystemMetrics(SM_CXDRAG) ||
+                         abs(point.y - drag.start.y) >= GetSystemMetrics(SM_CYDRAG))) drag.active = true;
+    if (!drag.active) {
+        if (release) {
+            const int row = drag.row;
+            endGroupDrag();
+            SendMessageW(list_, LB_SETSEL, FALSE, -1);
+            SendMessageW(list_, LB_SETSEL, TRUE, row);
+            preview();
+        }
+        return;
+    }
+    MapWindowPoints(window_, tree_.window, &point, 1);
+    const auto node = tree_.hit(point);
+    const auto* row = tree_.row(node);
+    const std::wstring target = !row || row->key == GroupTree::rootOnly ? L"" : row->key;
+    const bool allowed = row && (drag.group.empty() || (target != drag.group &&
+        target.find(drag.group + L"\\") != 0 && std::filesystem::path(drag.group).parent_path() != target));
+    if (!release) {
+        if (drag.hover != node) {
+            drag.hover = node;
+            drag.since = GetTickCount64();
+            TreeView_SelectDropTarget(tree_.window, allowed ? node : nullptr);
+            InvalidateRect(tree_.window, nullptr, FALSE);
+            SetTimer(window_, dragTimer, 120, nullptr);
+        }
+        SetCursor(LoadCursorW(nullptr, allowed ? IDC_HAND : IDC_NO));
+        return;
+    }
+    const auto source = drag.group;
+    const auto ids = drag.clips;
+    endGroupDrag();
+    if (!allowed || !syncNotes(true)) return;
+    if (!source.empty()) {
+        if (!store_.moveGroup(source, target)) { status(L"无法移动分组，请检查同名文件夹或路径。", true); return; }
+        folder_ = (std::filesystem::path(target) / std::filesystem::path(source).filename()).wstring();
+        rootOnly_ = false;
+        if (!syncNotes(true)) return;
+        status(L"分组已移动。");
+    } else {
+        if (!store_.moveFavorites(ids, target)) { status(L"未能移动收藏，请检查文件是否被占用。", true); return; }
+        folder_ = target;
+        rootOnly_ = target.empty();
+        rebuildCollections();
+        rebuildList(ids.front());
+        status(L"已移动 " + std::to_wstring(ids.size()) + L" 条收藏。");
+    }
+}
+
 void App::rebuildCollections() {
     std::set<std::wstring> groups, sourceNames;
+    groups.insert(store_.groups().begin(), store_.groups().end());
     for (const auto& item : store_.items()) {
         if (!item.group.empty()) groups.insert(item.group);
         if (!item.source.empty()) sourceNames.insert(item.source);
@@ -713,27 +1491,54 @@ void App::rebuildCollections() {
 }
 
 void App::openSearch() {
-    if (!searchOpen_) {
-        searchOpen_ = true;
+    if (expanded_) setExpanded(false);
+    if (!searching_) {
+        searching_ = true;
         layout();
-        ShowWindow(search_, SW_SHOWNA);
     }
     SetFocus(search_);
     SendMessageW(search_, EM_SETSEL, 0, -1);
 }
 
 void App::closeSearch() {
-    if (!searchOpen_) return;
-    searchOpen_ = false;
-    ShowWindow(search_, SW_HIDE);
-    SetWindowTextW(search_, L"");
-    layout();
+    if (searching_) {
+        searching_ = false;
+        layout();
+    }
+    if (GetWindowTextLengthW(search_)) SetWindowTextW(search_, L"");
 }
 
 void App::resetFilters() {
+    rootOnly_ = false;
     typeFilter_ = timeFilter_ = 0;
     sourceFilter_.clear();
     folder_.clear();
+}
+
+void App::updateFilters() {
+    const bool query = !trim(controlText(search_)).empty();
+    std::wstring next;
+    const auto add = [&](const std::wstring& name) {
+        if (!next.empty()) next += L"  ·  ";
+        next += name;
+    };
+    if (typeFilter_) add(kinds[typeFilter_ - 1].name);
+    if (timeFilter_) add(timeNames[timeFilter_]);
+    if (!sourceFilter_.empty()) add(sourceName(sourceFilter_));
+    if (!favoritesOnly_ || folded_) {
+        if (rootOnly_) add(L"未分组");
+        if (!folder_.empty()) add(folder_);
+    }
+    const bool reflow = favoriteLayout_ != favoritesOnly_ || activeFilters_.empty() != next.empty();
+    hasQuery_ = query;
+    if (activeFilters_ != next) {
+        activeFilters_ = std::move(next);
+        const auto label = L"清除筛选  " + activeFilters_;
+        SetWindowTextW(filterSummary_, label.c_str());
+        ui::tip(tips_, filterSummary_, label.c_str(), true);
+        InvalidateRect(filters_, nullptr, FALSE);
+    }
+    if (reflow) layout();
 }
 
 void App::focusList() {
@@ -741,19 +1546,26 @@ void App::focusList() {
 }
 
 void App::rebuildList(uint64_t focus) {
+    if (!favoritesOnly_ || !folder_.empty()) rootOnly_ = false;
+    updateFilters();
+    refreshTree();
     alignHistory();
-    const auto original = selectedIds();
+    // An explicit target (e.g. a just-created clip) takes precedence over the old caret.
+    auto original = focus ? std::vector<uint64_t>{focus} : selectedIds();
+    std::sort(original.begin(), original.end());
     if (!focus) focus = current();
-    const auto query = searchOpen_ ? fold(trim(controlText(search_))) : std::wstring{};
+    searchIndex_.begin(fold(trim(controlText(search_))), store_.revision());
     const auto now = std::time(nullptr);
     const int64_t threshold = timeFilter_ ? now - timeRanges[timeFilter_] : 0;
     std::vector<const Clip*> matches;
+    pinnedCount_ = 0;
     for (const auto& item : store_.items()) {
-        if ((favoritesOnly_ && !item.pinned) ||
+        if (item.pinned) ++pinnedCount_;
+        if ((favoritesOnly_ && !item.pinned) || (rootOnly_ && !item.group.empty()) ||
             (!folder_.empty() && folder_ != item.group) ||
             (typeFilter_ && kinds[typeFilter_ - 1].kind != item.kind) ||
             (!sourceFilter_.empty() && sourceFilter_ != item.source) ||
-            (threshold && item.copied < threshold) || !containsTerms(query, item)) continue;
+            (threshold && item.copied < threshold) || !searchIndex_.matches(item)) continue;
         matches.push_back(&item);
     }
     if (sort_ == oldestId) {
@@ -772,10 +1584,21 @@ void App::rebuildList(uint64_t focus) {
     for (const auto* item : matches) {
         const auto index = SendMessageW(list_, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(item->title.c_str()));
         if (index < 0) break;
-        const bool recent = formatTime(item->copied, L"%Y-%m-%d") == today;
-        visible_.push_back({item->id, item->title, kindName(item->kind),
-            formatTime(item->copied, recent ? L"%H:%M" : L"%m-%d %H:%M"), item->pinned});
-        if (std::find(original.begin(), original.end(), item->id) != original.end()) SendMessageW(list_, LB_SETSEL, TRUE, index);
+        std::wstring subtitle;
+        if (favoritesOnly_ && (item->kind == Kind::Markdown || item->kind == Kind::Text || item->kind == Kind::RichText)) {
+            subtitle = sea::subtitle(*item);
+        } else {
+            if (item->source == L"Markdown") subtitle = item->group.empty() ? L"收藏文件" : item->group;
+            else subtitle = item->source.empty() ? kindName(item->kind) : L"来自 " + sourceName(item->source);
+            if (item->copied) {
+                const bool recent = formatTime(item->copied, L"%Y-%m-%d") == today;
+                subtitle += L" · " + formatTime(item->copied, recent ? L"%H:%M" : L"%m-%d %H:%M");
+            }
+        }
+        const auto badge = item->kind == Kind::Markdown ? sea::noteBadge(*item) : badgeFor(item->kind);
+        visible_.push_back({item->id, item->title, std::move(subtitle), item->pinned, item->kind, badge});
+        if (std::binary_search(original.begin(), original.end(), item->id))
+            SendMessageW(list_, LB_SETSEL, TRUE, index);
     }
     if (!visible_.empty()) {
         const auto focused = std::find_if(visible_.begin(), visible_.end(),
@@ -785,10 +1608,11 @@ void App::rebuildList(uint64_t focus) {
         if (SendMessageW(list_, LB_GETSELCOUNT, 0, 0) <= 0) SendMessageW(list_, LB_SETSEL, TRUE, index);
     }
     SendMessageW(list_, WM_SETREDRAW, TRUE, 0);
-    ShowWindow(list_, visible_.empty() ? SW_HIDE : SW_SHOWNA);
+    if (expanded_ && visible_.empty()) setExpanded(false);
+    ShowWindow(list_, expanded_ || visible_.empty() ? SW_HIDE : SW_SHOWNA);
+    scrollThumb_ = {};
     InvalidateRect(list_, nullptr, TRUE);
-    RECT historyBox{0, u(49), previewBox_.left, previewBox_.bottom};
-    InvalidateRect(window_, &historyBox, FALSE);
+    InvalidateRect(window_, &sidebar_, FALSE);
     InvalidateRect(history_, nullptr, FALSE);
     InvalidateRect(favorites_, nullptr, FALSE);
     preview();
@@ -798,46 +1622,134 @@ void App::preview() {
     const Clip* clip = find(current());
     const auto ids = selectedIds();
     const bool have = clip != nullptr;
+    multiple_ = ids.size() > 1;
     EnableWindow(paste_, have);
+    ShowWindow(paste_, have ? SW_SHOWNA : SW_HIDE);
+    ShowWindow(copy_, have && !multiple_ ? SW_SHOWNA : SW_HIDE);
+    ShowWindow(queueButton_, multiple_ ? SW_SHOWNA : SW_HIDE);
+    ShowWindow(emptyAction_, have ? SW_HIDE : SW_SHOWNA);
+    if (lastMultiMode_ != multiple_) {
+        lastMultiMode_ = multiple_;
+        SetWindowTextW(paste_, multiple_ ? L"合并粘贴" : L"粘贴");
+        ui::tip(tips_, paste_, multiple_ ? L"合并文字后粘贴" : L"粘贴 (Enter) · 纯文本 (Ctrl+Enter)", true);
+    }
+    EnableWindow(copy_, have && !multiple_);
+    ShowWindow(expand_, have ? SW_SHOWNA : SW_HIDE);
     EnableWindow(pin_, have && ids.size() == 1);
     ShowWindow(pin_, have && ids.size() == 1 ? SW_SHOWNA : SW_HIDE);
-    SetWindowTextW(pin_, have && clip->pinned ? L"取消收藏" : L"收藏");
+    ShowWindow(edit_, have && ids.size() == 1 ? SW_SHOWNA : SW_HIDE);
+    if (have && lastPinned_ != clip->pinned) {
+        lastPinned_ = clip->pinned;
+        SetWindowTextW(pin_, clip->pinned ? L"取消收藏" : L"收藏");
+        ui::tip(tips_, pin_, clip->pinned ? L"取消收藏，同时移除对应文件" : L"收藏", true);
+    }
     const auto imageId = clip && ids.size() == 1 && clip->kind == Kind::Image ? clip->id : 0;
-    const int imageWidth = imageBox_.right - imageBox_.left - u(22);
-    const int imageHeight = imageBox_.bottom - imageBox_.top - u(22);
-    if (imageId != imageId_ || imageWidth != imageWidth_ || imageHeight != imageHeight_) {
+    // Keep only the current bounded bitmap. Window resizing scales the decoded
+    // pixels without reading the database or decoding the source on every frame.
+    if (imageId != imageId_) {
         if (image_) DeleteObject(std::exchange(image_, nullptr));
         imageId_ = imageId;
-        imageWidth_ = imageWidth;
-        imageHeight_ = imageHeight;
         Payload payload;
-        if (imageId && imageWidth > 0 && imageHeight > 0 && store_.load(imageId, payload))
-            image_ = makeImagePreview(payload, imageWidth, imageHeight);
+        if (imageId && store_.load(imageId, payload))
+            image_ = makeImagePreview(payload, 2048, 2048, &imageInfo_);
     }
+    emptyHint_.clear();
     previewTitle_.clear();
     previewDetails_.clear();
+    previewKind_ = Kind::Text;
     std::wstring text;
     if (clip && ids.size() <= 1) {
         previewTitle_ = clip->title;
-        previewDetails_ = kindName(clip->kind);
-        if (!clip->source.empty()) previewDetails_ += L"  ·  " + clip->source;
-        if (clip->copied) previewDetails_ += L"  ·  " + formatTime(clip->copied, L"%Y-%m-%d %H:%M");
+        previewKind_ = clip->kind;
+        previewDetails_ = image_ ? imageDescription(imageInfo_) : kindName(clip->kind);
+        if (clip->copied) {
+            const bool today = formatTime(clip->copied, L"%Y-%m-%d") == formatTime(std::time(nullptr), L"%Y-%m-%d");
+            const bool compact = !expanded_ && imageBox_.right - imageBox_.left < u(382);
+            if (compact && image_) previewDetails_ = kindName(clip->kind);
+            const auto stamp = compact ? (today ? L"%H:%M" : L"%m-%d %H:%M") :
+                                        (today ? L"今天 %H:%M" : L"%Y-%m-%d %H:%M");
+            previewDetails_ += L"  ·  " + formatTime(clip->copied, stamp);
+        }
+        if (!clip->group.empty()) {
+            const auto group = imageBox_.right - imageBox_.left < u(382) ?
+                std::filesystem::path(clip->group).filename().wstring() : clip->group;
+            previewDetails_ += L"  ·  " + group;
+        }
+        else if (!clip->source.empty() && clip->source != L"Markdown") previewDetails_ += L"  ·  " + sourceName(clip->source);
         text = clip->text;
-        if (!clip->group.empty()) text += L"\r\n\r\n分组  " + clip->group;
+        if (imageId && !image_) text = L"此图片暂时无法预览，仍可尝试粘贴。";
         if (!clip->tags.empty()) text += L"\r\n标签  " + clip->tags;
         if (!clip->keyword.empty()) text += L"\r\n缩写  " + clip->keyword;
     } else if (ids.size() > 1) {
         previewTitle_ = L"已选中 " + std::to_wstring(ids.size()) + L" 条";
-        previewDetails_ = L"可合并成一段，或加入顺序粘贴队列";
+        previewDetails_ = imageBox_.right - imageBox_.left < u(382) ? L"合并或顺序粘贴" : L"可合并成一段，或加入顺序粘贴队列";
         for (const auto id : ids) {
             if (const auto* entry = find(id)) text += oneLine(entry->title) + L"\r\n";
         }
     } else {
-        previewTitle_ = L"选中一条记录";
+        const wchar_t* action = L"新建短语";
+        if (!visible_.empty()) {
+            previewTitle_ = L"未选中记录";
+            emptyHint_ = L"在左侧选一条记录，查看完整内容。";
+            action = L"选择第一条";
+        } else if (hasQuery_ || !activeFilters_.empty()) {
+            previewTitle_ = L"没有匹配的记录";
+            emptyHint_ = L"换个关键词，或清除当前搜索和筛选。";
+            action = L"清除搜索和筛选";
+        } else if (favoritesOnly_) {
+            previewTitle_ = rootOnly_ || !folder_.empty() ? L"这个分组还没有内容" : L"还没有收藏";
+            emptyHint_ = L"点击记录上的星标，或新建一条常用短语。";
+        } else {
+            previewTitle_ = L"剪贴历史为空";
+            emptyHint_ = L"复制文字或图片后，按 Ctrl+Alt+V 随时查看。";
+        }
+        if (controlText(emptyAction_) != action) SetWindowTextW(emptyAction_, action);
     }
-    SetWindowTextW(body_, text.c_str());
-    ShowWindow(body_, image_ || !have ? SW_HIDE : SW_SHOWNA);
-    InvalidateRect(window_, &previewBox_, TRUE);
+    const auto nextId = have && !multiple_ ? clip->id : 0;
+    const bool sameContent = nextId == lastPreviewId_ && text == lastPreview_;
+    bool rendered = false;
+    if (clip && ids.size() == 1 && clip->kind == Kind::Markdown) {
+        if (!markdown_) {
+            markdown_ = createMarkdownPreview(window_, panel);
+            if (markdown_) {
+                ui::accessibleName(markdown_, L"Markdown 预览");
+                SetWindowSubclass(markdown_, previewInput, editId, 0);
+            }
+        }
+        if (markdown_) {
+            RECT r{};
+            GetWindowRect(body_, &r);
+            MapWindowPoints(nullptr, window_, reinterpret_cast<POINT*>(&r), 2);
+            MoveWindow(markdown_, r.left, r.top, r.right - r.left, r.bottom - r.top, FALSE);
+            const bool reflow = markdownWidth_ != r.right - r.left && clip->text.find(L'|') != clip->text.npos;
+            markdownWidth_ = r.right - r.left;
+            rendered = sameContent && rendered_ && !reflow;
+            if (!rendered) rendered = renderMarkdown(markdown_, clip->text,
+                std::wstring_view(text).substr(clip->text.size()));
+        }
+    }
+    if (markdown_) ShowWindow(markdown_, rendered ? SW_SHOWNA : SW_HIDE);
+    if (!rendered && (!sameContent || rendered_)) setMultilineText(body_, text);
+    lastPreviewId_ = nextId;
+    lastPreview_ = std::move(text);
+    rendered_ = rendered;
+    if (!rendered && !image_ && have) {
+        // Measure at the full text width so short snippets don't show a disabled scrollbar.
+        ShowScrollBar(body_, SB_VERT, FALSE);
+        RECT textArea{};
+        SendMessageW(body_, EM_GETRECT, 0, reinterpret_cast<LPARAM>(&textArea));
+        HDC dc = GetDC(body_);
+        auto oldFont = SelectObject(dc, bodyFont_);
+        TEXTMETRICW metric{};
+        GetTextMetricsW(dc, &metric);
+        SelectObject(dc, oldFont);
+        ReleaseDC(body_, dc);
+        const auto lines = SendMessageW(body_, EM_GETLINECOUNT, 0, 0);
+        if (lines * metric.tmHeight > textArea.bottom - textArea.top)
+            ShowScrollBar(body_, SB_VERT, TRUE);
+    }
+    ShowWindow(body_, rendered || image_ || !have ? SW_HIDE : SW_SHOWNA);
+    InvalidateRect(window_, &previewBox_, FALSE);
 }
 
 void App::navigate(int delta) {
@@ -845,14 +1757,11 @@ void App::navigate(int delta) {
     alignHistory();
     const auto old = SendMessageW(list_, LB_GETCARETINDEX, 0, 0);
     const auto index = std::clamp(static_cast<int>(old) + delta, 0, static_cast<int>(visible_.size()) - 1);
-    SendMessageW(list_, LB_SETSEL, FALSE, -1);
-    SendMessageW(list_, LB_SETCARETINDEX, index, FALSE);
-    SendMessageW(list_, LB_SETSEL, TRUE, index);
-    preview();
+    selectRow(index);
 }
 
 void App::report(bool ok, const wchar_t* success, const wchar_t* failure) {
-    status(ok ? success : failure);
+    status(ok ? success : failure, !ok);
 }
 
 void App::checkUpdates() {
@@ -929,7 +1838,7 @@ void App::handleUpdateResult() {
     updateTask_ = UpdateTask::Idle;
     EnableWindow(upgrade_, TRUE);
     SetWindowTextW(upgrade_, L"升级并重启");
-    status(L"更新失败。请检查网络和程序目录的写入权限后重试。");
+    status(L"更新失败。请检查网络和程序目录的写入权限后重试。", true);
 }
 
 void App::capture() {
@@ -940,24 +1849,25 @@ void App::capture() {
     case CaptureResult::Busy:
         if (++captureAttempts_ < 12) SetTimer(window_, captureTimer, 35, nullptr);
         break;
+    case CaptureResult::Excluded:
     case CaptureResult::Ignored:
         break;
     case CaptureResult::Captured:
         if (store_.capture(std::move(clip), std::move(payload))) {
-            if (IsWindowVisible(window_)) {
+            if (!busy_ && !groupDrag_ && IsWindowVisible(window_)) {
                 rebuildCollections();
                 rebuildList();
             } else {
                 contentDirty_ = true;
             }
         } else {
-            status(L"剪贴记录保存失败，可能已达到本机容量上限。");
+            status(L"剪贴记录保存失败，可能已达到本机容量上限。", true);
         }
         break;
     }
 }
 
-void App::edit(bool create) {
+void App::edit(bool create, bool markdown) {
     Clip item;
     std::wstring body;
     bool editable = true;
@@ -970,50 +1880,84 @@ void App::edit(bool create) {
         const auto* entry = find(current());
         if (!entry || selectedIds().size() != 1) return;
         item = *entry;
-        editable = item.kind != Kind::Image && item.kind != Kind::Files && item.kind != Kind::RichText;
+        editable = item.kind != Kind::Image && item.kind != Kind::Files;
+        if (markdown && !editable) return;
         if (editable) {
             Payload payload;
             if (!store_.load(item.id, payload)) {
-                status(L"无法读取剪贴正文。");
+                status(L"无法读取剪贴正文。", true);
                 return;
             }
             body = plainText(payload);
+            if (item.kind == Kind::RichText && body.empty()) {
+                if (markdown) {
+                    status(L"该富文本没有可用的纯文本正文。");
+                    return;
+                }
+                editable = false;
+            } else if (item.kind == Kind::RichText && markdown) {
+                // Only the explicit "new Markdown copy" command creates a separate editable clip.
+                create = true;
+                item.id = 0;
+                item.keyword.clear();
+                item.title += L" · Markdown";
+                item.copied = std::time(nullptr);
+                item.source = manualSource;
+            }
         } else {
             body = item.text;
         }
     }
 
-    const auto originalBody = body;
+    const auto originalKind = item.kind;
+    const auto originalTitle = item.title;
+    if (markdown) item.kind = Kind::Markdown;
+    auto focus = item.id;
+    bool preserveRich = false;
+    const auto persist = [&](Clip draft, const std::wstring& nextBody) {
+        draft.title = trim(std::move(draft.title));
+        draft.group = trim(std::move(draft.group));
+        draft.tags = trim(std::move(draft.tags));
+        draft.keyword = trim(std::move(draft.keyword));
+        const bool changed = editable && nextBody != body;
+        preserveRich = !create && changed && originalKind == Kind::RichText;
+        if (draft.title.empty() || (changed && !create && draft.title == originalTitle &&
+            originalTitle == bodyTitle(body, originalKind)))
+            draft.title = bodyTitle(nextBody, draft.kind);
+        if (draft.title.empty()) draft.title = kindName(draft.kind);
+        if (create || changed) {
+            draft.text = nextBody.substr(0, 16384);
+            if (!draft.text.empty() && IS_HIGH_SURROGATE(draft.text.back())) draft.text.pop_back();
+            if (draft.kind != Kind::Markdown) draft.kind = Kind::Text;
+        }
+        if (preserveRich) draft.copied = std::time(nullptr);
+        const bool ok = create ? store_.add(draft, makeTextPayload(nextBody), &focus) :
+            (changed ? store_.replace(draft, makeTextPayload(nextBody), preserveRich) : store_.update(draft));
+        if (ok) item = std::move(draft);
+        return ok;
+    };
     busy_ = true;
-    const bool accepted = editClip(window_, item, body, editable, create);
+    const bool accepted = editClip(window_, item, body, editable, create, persist);
     busy_ = false;
     if (!accepted) return;
-    item.title = trim(std::move(item.title));
-    item.group = trim(std::move(item.group));
-    item.tags = trim(std::move(item.tags));
-    item.keyword = trim(std::move(item.keyword));
-    if (item.title.empty()) item.title = trim(oneLine(body, 90));
-    if (item.title.empty()) item.title = kindName(item.kind);
-    const bool replace = create || (editable && body != originalBody);
-    if (replace) {
-        item.text = body.substr(0, 16384);
-        item.kind = Kind::Text;
-    }
-    const bool ok = create ? store_.add(item, makeTextPayload(body)) :
-        (replace ? store_.replace(item, makeTextPayload(body)) : store_.update(item));
-    if (ok) {
-        rebuildCollections();
-        auto focus = item.id;
-        if (create && !store_.items().empty()) {
-            focus = store_.items().front().id;
-            favoritesOnly_ = false;
-            resetFilters();
-            closeSearch();
+    if (!folder_.empty() && item.pinned) folder_ = item.group;
+    rebuildCollections();
+    if (typeFilter_ && item.kind != originalKind) typeFilter_ = 0;
+    if (create) {
+        // Newly saved snippets must not disappear behind a filter or an
+        // unassigned-only view that no longer includes them.
+        const bool keepFolder = !folder_.empty() || rootOnly_;
+        resetFilters();
+        if (keepFolder && item.pinned) {
+            folder_ = item.group;
+            rootOnly_ = favoritesOnly_ && folder_.empty();
         }
-        SendMessageW(list_, LB_SETSEL, FALSE, -1);
-        rebuildList(focus);
+        if (!item.pinned) favoritesOnly_ = false;
+        closeSearch();
     }
-    report(ok, L"已保存。", L"无法保存，剪贴可能过大或磁盘不可写。");
+    SendMessageW(list_, LB_SETSEL, FALSE, -1);
+    rebuildList(focus);
+    status(preserveRich ? L"已保存，原富文本保留在历史中。" : L"已保存。");
 }
 
 bool App::payloadFor(uint64_t id, bool plain, Payload& payload) const {
@@ -1026,49 +1970,89 @@ bool App::payloadFor(uint64_t id, bool plain, Payload& payload) const {
         auto text = plainText(payload);
         if (text.empty()) return false;
         auto expanded = templateText ? expandSnippet(text) : text;
+        if (expanded.empty()) return false;
         if (plain || expanded != text) payload = makeTextPayload(expanded);
     }
     return !payload.empty();
 }
 
-void App::publish(Payload payload, HWND target, bool copyOnly) {
+void App::copyClip(uint64_t id, bool hideAfterCopy) {
+    Payload payload;
+    if (!payloadFor(id, false, payload)) {
+        status(L"无法读取选中的剪贴。", true);
+        return;
+    }
+    publish(std::move(payload), nullptr, hideAfterCopy);
+}
+
+void App::advanceQueue(uint64_t queued) {
+    if (queued && queuePosition_ < queue_.size() && queue_[queuePosition_] == queued) ++queuePosition_;
+}
+
+void App::cancelPaste() {
+    pending_.reset();
+    KillTimer(window_, pasteTimer);
+}
+
+void App::publish(Payload payload, HWND target, bool hideAfterCopy, uint64_t queued) {
     if (payload.empty()) {
         status(L"没有可粘贴的内容。");
         return;
     }
-    if (copyOnly || !target || !IsWindow(target)) {
-        report(writeClipboard(window_, payload), L"已复制，请在目标窗口按 Ctrl+V。", L"剪贴板被占用，请重试。");
+    // A newer explicit action supersedes a pending paste, without consuming its queue item.
+    cancelPaste();
+    DWORD process = 0;
+    if (!target || !GetWindowThreadProcessId(target, &process)) {
+        if (!writeClipboard(window_, payload)) {
+            status(L"剪贴板被占用，请重试。", true);
+            return;
+        }
+        advanceQueue(queued);
+        if (hideAfterCopy) {
+            status(L"");
+            ShowWindow(window_, SW_HIDE);
+        } else status(L"已复制，请在目标窗口按 Ctrl+V。");
         return;
     }
-    pending_.emplace(PendingPaste{std::move(payload), target, GetTickCount64() + 1400});
-    SetTimer(window_, pasteTimer, 20, nullptr);
+    pending_.emplace(PendingPaste{std::move(payload), target, process, GetClipboardSequenceNumber(),
+                                  GetTickCount64() + 1400, queued});
+    if (!SetTimer(window_, pasteTimer, 20, nullptr)) {
+        cancelPaste();
+        status(L"暂时无法粘贴，请重试。", true);
+    }
 }
 
 void App::finishPaste() {
-    if (!pending_) {
-        KillTimer(window_, pasteTimer);
+    if (!pending_ || busy_) { cancelPaste(); return; }
+    const auto sequence = pending_->sequence;
+    if (sequence && GetClipboardSequenceNumber() != sequence) {
+        cancelPaste();
+        status(L"剪贴板已有新内容，已取消本次粘贴。", true);
         return;
     }
     const bool timeLeft = GetTickCount64() < pending_->deadline;
     if (timeLeft && ((GetAsyncKeyState(VK_CONTROL) | GetAsyncKeyState(VK_SHIFT) |
-        GetAsyncKeyState(VK_MENU) | GetAsyncKeyState(VK_LWIN) | GetAsyncKeyState(VK_RWIN)) & 0x8000)) return;
-    if (!writeClipboard(window_, pending_->payload)) {
+        GetAsyncKeyState(VK_MENU) | GetAsyncKeyState(VK_LWIN) | GetAsyncKeyState(VK_RWIN) |
+        GetAsyncKeyState('V')) & 0x8000)) return;
+    if (!writeClipboard(window_, pending_->payload, sequence)) {
         if (timeLeft) return;
-        status(L"剪贴板被占用，请重试。");
-    } else {
-        const auto target = pending_->target;
-        const HWND foreground = outsideWindow(window_);
-        if (timeLeft && IsWindow(target) && (!foreground || foreground == target)) {
-            const bool focused = activatePasteTarget(target);
-            if (focused) ShowWindow(window_, SW_HIDE);
-            const bool sent = focused && externalTarget(GetForegroundWindow(), window_) == target && sendPaste();
-            report(sent, L"已粘贴。", L"已复制，请在目标窗口按 Ctrl+V。");
-        } else {
-            status(L"已复制，请在目标窗口按 Ctrl+V。");
-        }
+        cancelPaste();
+        status(L"剪贴板被占用，请重试。", true);
+        return;
     }
-    pending_.reset();
-    KillTimer(window_, pasteTimer);
+    const auto written = GetClipboardSequenceNumber();
+    const auto target = pending_->target;
+    DWORD process = 0;
+    GetWindowThreadProcessId(target, &process);
+    const bool sameTarget = process != 0 && process == pending_->process;
+    advanceQueue(pending_->queued);
+    cancelPaste();
+    const HWND foreground = outsideWindow(window_);
+    if (timeLeft && sameTarget && (!foreground || foreground == target) && activatePasteTarget(target)) {
+        ShowWindow(window_, SW_HIDE);
+        if (sendPaste(target, written)) { status(L"已粘贴。"); return; }
+    }
+    status(L"已复制，请在目标窗口按 Ctrl+V。");
 }
 
 void App::pasteSelection(bool plain, bool merge) {
@@ -1079,12 +2063,12 @@ void App::pasteSelection(bool plain, bool merge) {
         for (const auto id : ids) {
             Payload payload;
             if (!payloadFor(id, true, payload)) {
-                status(L"合并粘贴仅适用于含文字的剪贴。图片和文件可加入队列。");
+                status(L"只能合并文字。图片和文件请用队列。", true);
                 return;
             }
             auto text = plainText(payload);
             if (combined.size() + text.size() > 15 * 1024 * 1024) {
-                status(L"合并后的内容过大，请减少所选条目。");
+                status(L"合并后的内容过大，请减少所选条目。", true);
                 return;
             }
             if (!combined.empty()) combined += L"\r\n";
@@ -1095,22 +2079,27 @@ void App::pasteSelection(bool plain, bool merge) {
     }
     Payload payload;
     if (payloadFor(ids.front(), plain, payload)) publish(std::move(payload), previous_, false);
-    else status(plain ? L"这一条没有纯文本版本。" : L"无法读取选中的剪贴。");
+    else status(plain ? L"这一条没有纯文本版本。" : L"无法读取选中的剪贴。", true);
 }
 
 void App::bindCurrent(unsigned slot) {
     Clip item;
     Payload payload;
-    if (readClipboard(window_, item, payload, true) != CaptureResult::Captured) {
-        status(L"当前剪贴板为空、被占用或不支持此格式。");
+    const auto read = readClipboard(window_, item, payload, true);
+    if (read == CaptureResult::Excluded) {
+        status(L"来源应用已禁止记录这条内容。", true);
+        return;
+    }
+    if (read != CaptureResult::Captured) {
+        status(L"当前剪贴板为空、被占用或不支持此格式。", true);
         return;
     }
     item.copied = std::time(nullptr);
-    if (!store_.capture(item, std::move(payload)) || store_.items().empty()) {
-        status(L"无法保存到快捷槽位。");
+    uint64_t id = 0;
+    if (!store_.capture(item, std::move(payload), &id)) {
+        status(L"无法保存到快捷槽位。", true);
         return;
     }
-    const auto id = store_.items().front().id;
     report(store_.saveShortcut(slot, id), L"已把当前剪贴板保存到槽位。", L"快捷槽位保存失败。");
     rebuildCollections();
     rebuildList(id);
@@ -1120,21 +2109,24 @@ void App::pasteSlot(unsigned slot) {
     Payload payload;
     const auto id = store_.shortcut(slot);
     if (id && payloadFor(id, false, payload)) publish(std::move(payload), previous_, false);
-    else status(L"该快捷槽位还没有内容。");
+    else status(L"该快捷槽位还没有内容。", true);
 }
 
 void App::pasteQueue() {
+    if (pending_ && pending_->queued) return;
     while (queuePosition_ < queue_.size()) {
+        const auto id = queue_[queuePosition_];
+        if (!find(id)) { ++queuePosition_; continue; }
         Payload payload;
-        if (payloadFor(queue_[queuePosition_++], false, payload)) {
-            publish(std::move(payload), previous_, false);
-            return;
-        }
+        if (payloadFor(id, false, payload)) publish(std::move(payload), previous_, false, id);
+        else status(L"暂时无法读取队列条目，请重试。", true);
+        return;
     }
     status(L"没有待粘贴的队列条目。");
 }
 
-void App::actions(HWND anchor, bool forSelection, bool tray) {
+void App::actions(HWND anchor, bool forSelection, bool tray, bool onlyFilters) {
+    if (!tray) syncNotes(false);
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
     const auto add = [](HMENU handle, UINT id, const wchar_t* label, bool enabled = true) {
@@ -1151,8 +2143,25 @@ void App::actions(HWND anchor, bool forSelection, bool tray) {
         add(menu, pasteId, L"粘贴\tEnter", !ids.empty());
         add(menu, plainId, L"以纯文本粘贴\tCtrl+Enter", !ids.empty());
         add(menu, copyId, L"复制到系统剪贴板\tCtrl+C", ids.size() == 1);
-        add(menu, editId, L"编辑名称、分组和标签", ids.size() == 1);
-        add(menu, pinId, L"切换收藏", ids.size() == 1);
+        add(menu, editId, L"编辑剪贴\tCtrl+E", ids.size() == 1);
+        const auto* entry = find(current());
+        if (ids.size() == 1 && entry && entry->kind != Kind::Files && entry->kind != Kind::Image &&
+                entry->kind != Kind::Markdown)
+            add(menu, editMarkdownId, entry->kind == Kind::RichText ? L"从纯文本新建 Markdown 副本" : L"用 Markdown 编辑");
+        add(menu, pinId, entry && entry->pinned ? L"取消收藏并移除收藏文件" : L"收藏", ids.size() == 1);
+        if (entry && entry->pinned && ids.size() == 1) {
+            add(menu, locateNoteId, L"在文件夹中显示 Markdown 文件");
+            if (HMENU sub = CreatePopupMenu()) {
+                menuFolders = store_.groups();
+                add(sub, folderMenuId, L"未分组（根目录）", !entry->group.empty());
+                for (size_t i = 0; i < menuFolders.size(); ++i) {
+                    std::wstring label;
+                    for (auto ch : menuFolders[i]) { if (ch == L'&') label += ch; label += ch; }
+                    add(sub, folderMenuId + 1 + static_cast<UINT>(i), label.c_str(), menuFolders[i] != entry->group);
+                }
+                AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(sub), L"移到分组");
+            }
+        }
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         add(menu, joinId, L"合并为一段粘贴", ids.size() > 1);
         add(menu, queueId, L"设为顺序粘贴队列", !ids.empty());
@@ -1160,8 +2169,12 @@ void App::actions(HWND anchor, bool forSelection, bool tray) {
         if (slots) {
             for (UINT slot = 1; slot <= 9; ++slot) {
                 const auto* bound = find(store_.shortcut(slot));
-                auto label = std::to_wstring(slot) + L"  " +
-                    (bound ? oneLine(bound->title, 25) : std::wstring(L"空"));
+                auto label = std::to_wstring(slot) + L"  ";
+                if (!bound) label += L"空";
+                else for (auto ch : oneLine(bound->title, 25)) {
+                    if (ch == L'&') label += ch;
+                    label += ch;
+                }
                 add(slots, bindId + slot, label.c_str(), ids.size() == 1);
             }
             AppendMenuW(slots, MF_SEPARATOR, 0, nullptr);
@@ -1174,9 +2187,12 @@ void App::actions(HWND anchor, bool forSelection, bool tray) {
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         add(menu, eraseId, L"删除剪贴\tDelete", !ids.empty());
     } else {
-        add(menu, searchMenuId, L"查找\tCtrl+F");
-        add(menu, newId, L"新建短语");
-        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        if (!onlyFilters) {
+            add(menu, searchMenuId, L"查找\tCtrl+F");
+            add(menu, newId, L"新建短语\tCtrl+N");
+            add(menu, newMarkdownId, L"新建 Markdown\tCtrl+M");
+            AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        }
         const auto options = [menu, &add](UINT base, const wchar_t* caption,
             const std::vector<std::wstring>& labels, size_t selectedIndex) {
             if (HMENU sub = CreatePopupMenu()) {
@@ -1207,9 +2223,17 @@ void App::actions(HWND anchor, bool forSelection, bool tray) {
         menuFolders = folders_;
         menuSources = sources_;
         sourceMenuId = folderMenuId + static_cast<UINT>(menuFolders.size()) + 1;
-        libraryOptions(folderMenuId, L"资料夹", L"全部资料夹", menuFolders, folder_);
+        libraryOptions(folderMenuId, L"分组", L"全部分组", menuFolders, folder_);
+        if (!onlyFilters) {
+            add(menu, createGroupId, L"新建分组…");
+            const auto& directories = store_.groups();
+            if (std::find(directories.begin(), directories.end(), folder_) != directories.end()) {
+                add(menu, renameGroupId, L"重命名当前分组…");
+                add(menu, deleteGroupId, L"删除当前分组…");
+            }
+        }
         libraryOptions(sourceMenuId, L"来源", L"全部来源", menuSources, sourceFilter_);
-        add(menu, clearFiltersId, L"清除筛选", typeFilter_ || timeFilter_ || !folder_.empty() || !sourceFilter_.empty());
+        add(menu, clearFiltersId, L"清除筛选", typeFilter_ || timeFilter_ || !folder_.empty() || rootOnly_ || !sourceFilter_.empty());
         if (HMENU sorting = CreatePopupMenu()) {
             add(sorting, newestId, L"最新复制在前");
             add(sorting, oldestId, L"最早复制在前");
@@ -1217,34 +2241,57 @@ void App::actions(HWND anchor, bool forSelection, bool tray) {
             CheckMenuRadioItem(sorting, newestId, titleSortId, sort_, MF_BYCOMMAND);
             AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(sorting), L"排序方式");
         }
-        add(menu, exportId, L"备份收藏和分组");
-        add(menu, importId, L"导入素材备份");
-        add(menu, helpId, L"快捷键与使用方式");
+        if (!onlyFilters) {
+            AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+            add(menu, openNotesId, L"打开收藏文件夹");
+            add(menu, changeNotesId, L"更换收藏文件夹…");
+            add(menu, syncNotesId, L"重新同步收藏文件");
+            add(menu, exportId, L"备份收藏和分组");
+            add(menu, importId, L"导入素材备份");
+            add(menu, helpId, L"快捷键与使用方式");
+        }
     }
-    if (!forSelection) {
+    if (!forSelection && !onlyFilters) {
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         add(menu, exitId, L"退出 CopiPop");
     }
     POINT point{};
-    if (anchor && anchor != list_) {
+    const bool footer = anchor == more_ || anchor == options_;
+    if (anchor == filters_) {
         RECT bounds{};
         GetWindowRect(anchor, &bounds);
-        point = POINT{bounds.right, bounds.bottom + u(4)};
+        point = POINT{bounds.left, bounds.bottom + u(4)};
+    } else if (footer) {
+        RECT bounds{};
+        GetWindowRect(anchor, &bounds);
+        point = POINT{bounds.left, bounds.top - u(5)};
     } else {
         GetCursorPos(&point);
     }
     if (tray) SetForegroundWindow(window_);
     busy_ = true;
     const auto command = static_cast<UINT>(TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON |
-        (anchor && anchor != list_ ? TPM_RIGHTALIGN : TPM_LEFTALIGN), point.x, point.y, 0, window_, nullptr));
+        (footer ? TPM_BOTTOMALIGN : TPM_TOPALIGN), point.x, point.y, 0, window_, nullptr));
     busy_ = false;
     DestroyMenu(menu);
     if (tray) PostMessageW(window_, WM_NULL, 0, 0);
     if (!command) return;
-    if (!tray && !forSelection && command >= folderMenuId && command < sourceMenuId) {
+    if (forSelection && command >= folderMenuId && command - folderMenuId <= menuFolders.size()) {
+        const auto* entry = find(current());
+        if (!entry || !entry->pinned) return;
+        auto moved = *entry;
+        const auto index = command - folderMenuId;
+        moved.group = index ? menuFolders[index - 1] : std::wstring{};
+        if (!store_.update(moved)) { status(L"移动失败，请检查文件是否被占用。", true); return; }
+        if (!folder_.empty()) folder_ = moved.group;
+        rebuildCollections();
+        rebuildList(moved.id);
+        status(L"已移动收藏。");
+        return;
+    } else if (!tray && !forSelection && command >= folderMenuId && command < sourceMenuId) {
         const auto index = command - folderMenuId;
         folder_ = index ? menuFolders[index - 1] : std::wstring{};
-        if (!folder_.empty()) favoritesOnly_ = false;
+        rootOnly_ = false;
     } else if (!tray && !forSelection && command >= sourceMenuId && command - sourceMenuId <= menuSources.size()) {
         const auto index = command - sourceMenuId;
         sourceFilter_ = index ? menuSources[index - 1] : std::wstring{};
@@ -1272,22 +2319,51 @@ void App::doCommand(int command) {
     }
     if (command > bindId && command <= bindId + 9) {
         const auto ids = selectedIds();
-        if (ids.size() == 1) report(store_.saveShortcut(command - bindId, ids.front()), L"已分配快捷槽位。", L"无法保存快捷槽位。");
+        if (ids.size() == 1) {
+            report(store_.saveShortcut(command - bindId, ids.front()), L"已分配快捷槽位。", L"无法保存快捷槽位。");
+            rebuildCollections();
+            rebuildList(ids.front());
+        }
         return;
     }
     if (command > unbindId && command <= unbindId + 9) {
         report(store_.saveShortcut(command - unbindId, 0), L"槽位已清空。", L"无法清空快捷槽位。");
+        rebuildCollections();
+        rebuildList();
         return;
     }
     switch (command) {
     case historyId:
     case favoritesId:
+        if (command == favoritesId) syncNotes(false);
         favoritesOnly_ = command == favoritesId;
+        rootOnly_ = false;
         folder_.clear();
         rebuildList();
         focusList();
         break;
+    case expandId: setExpanded(!expanded_); break;
+    case minimizeId: ShowWindow(window_, SW_MINIMIZE); break;
+    case maximizeId: ShowWindow(window_, IsZoomed(window_) ? SW_RESTORE : SW_MAXIMIZE); break;
+    case closeId: PostMessageW(window_, WM_CLOSE, 0, 0); break;
     case searchMenuId: openSearch(); break;
+    case filtersId: actions(filters_, false, false, true); break;
+    case emptyActionId:
+        if (!visible_.empty()) {
+            selectRow(0);
+            focusList();
+        } else if (hasQuery_ || !activeFilters_.empty()) {
+            resetFilters();
+            if (hasQuery_) closeSearch();
+            else rebuildList();
+            focusList();
+        } else edit(true);
+        break;
+    case closeSearchId:
+        closeSearch();
+        focusList();
+        break;
+    case filterSummaryId:
     case clearFiltersId:
         resetFilters();
         rebuildList();
@@ -1295,18 +2371,64 @@ void App::doCommand(int command) {
         break;
     case upgradeId: downloadUpgrade(); break;
     case newId: edit(true); break;
+    case newMarkdownId: edit(true, true); break;
+    case editMarkdownId: edit(false, true); break;
     case moreId: actions(more_, false); break;
+    case optionsId: actions(options_, false); break;
+    case toggleGroupsId:
+        folded_ = !folded_;
+        SetWindowTextW(toggleGroups_, folded_ ? L"展开分组" : L"收起分组");
+        ui::tip(tips_, toggleGroups_, folded_ ? L"展开分组" : L"收起分组", true);
+        updateFilters();
+        layout();
+        refreshTree();
+        preview();
+        break;
+    case addGroupId: doCommand(folder_.empty() ? createGroupId : childGroupId); break;
+    case childGroupId:
+    case createGroupId:
+    case renameGroupId:
+    case deleteGroupId: {
+        const auto original = folder_;
+        if (command != createGroupId && original.empty()) break;
+        const std::filesystem::path relative(original);
+        const bool child = command == childGroupId;
+        std::wstring name = command == createGroupId || child ? L"" : relative.filename().wstring();
+        busy_ = true;
+        const bool deleting = command == deleteGroupId;
+        const bool accepted = deleting ?
+            MessageBoxW(window_, (L"将分组「" + original + L"」及其中所有文件和子文件夹移到回收站？\n"
+                         L"该组收藏将取消，已同步的内容保留在历史中。").c_str(),
+                         L"删除分组", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES :
+            editGroup(window_, name, child ? original : relative.parent_path().wstring());
+        busy_ = false;
+        if (!accepted || !syncNotes(true)) break;
+        const auto target = child ? (relative / name).wstring() :
+            command == renameGroupId ? (relative.parent_path() / name).wstring() : name;
+        busy_ = true;
+        const bool ok = deleting ? recycleGroup(window_, groupPath(store_.favoritesFolder(), original)) :
+            command == createGroupId || child ? store_.createGroup(target) : store_.renameGroup(original, target);
+        busy_ = false;
+        if (!ok) { status(L"操作未完成，请检查分组名称、同名目录或文件占用。", true); break; }
+        folder_ = deleting ? L"" : target;
+        rootOnly_ = false;
+        favoritesOnly_ = true;
+        syncNotes(true);
+        rebuildCollections();
+        rebuildList();
+        break;
+    }
     case pasteId: pasteSelection(false, false); break;
     case plainId: pasteSelection(true, false); break;
     case joinId: pasteSelection(true, true); break;
     case editId: edit(false); break;
     case copyId: {
         const auto ids = selectedIds();
-        Payload payload;
-        if (ids.size() == 1 && payloadFor(ids.front(), false, payload)) publish(std::move(payload), nullptr, true);
+        if (ids.size() == 1) copyClip(ids.front(), false);
         break;
     }
     case queueId:
+        cancelPaste();
         queue_ = selectedIds();
         queuePosition_ = 0;
         if (!queue_.empty()) status(L"队列已就绪，Ctrl+Alt+B 逐条粘贴。");
@@ -1325,18 +2447,57 @@ void App::doCommand(int command) {
         const auto ids = selectedIds();
         if (ids.empty()) break;
         busy_ = true;
-        const auto answer = MessageBoxW(window_, L"删除所选剪贴及其收藏和槽位关联？",
-            L"CopiPop", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2);
+        const auto pins = std::count_if(ids.begin(), ids.end(), [this](uint64_t id) {
+            const auto* clip = find(id);
+            return clip && clip->pinned;
+        });
+        auto question = L"删除选中的 " + std::to_wstring(ids.size()) + L" 条记录？";
+        if (pins) question += L"\n将同时移除 " + std::to_wstring(pins) + L" 个收藏文件。";
+        question += L"\n相关快捷槽位将清空，此操作无法撤销。";
+        const auto answer = MessageBoxW(window_, question.c_str(),
+            L"删除记录", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
         busy_ = false;
         if (answer == IDYES) {
-            bool ok = true;
-            for (const auto id : ids) ok &= store_.erase(id);
+            const bool ok = store_.eraseMany(ids);
             rebuildCollections();
             rebuildList();
-            report(ok, L"已删除所选条目。", L"部分条目未能删除。");
+            report(ok, L"已删除所选条目。", L"删除未完成，请检查收藏文件是否被修改或占用。");
         }
         break;
     }
+    case openNotesId:
+        if (reinterpret_cast<INT_PTR>(ShellExecuteW(window_, L"open", store_.favoritesFolder().c_str(),
+                                                   nullptr, nullptr, SW_SHOWNORMAL)) <= 32)
+            status(L"无法打开收藏文件夹。", true);
+        break;
+    case locateNoteId: {
+        const auto path = store_.favoriteFile(current());
+        if (path.empty()) { status(L"无法定位收藏文件。", true); break; }
+        PIDLIST_ABSOLUTE pidl = nullptr;
+        if (FAILED(SHParseDisplayName(path.c_str(), nullptr, &pidl, 0, nullptr)) ||
+            FAILED(SHOpenFolderAndSelectItems(pidl, 0, nullptr, 0))) status(L"无法定位收藏文件。", true);
+        CoTaskMemFree(pidl);
+        break;
+    }
+    case changeNotesId: {
+        busy_ = true;
+        const auto path = chooseLibraryFile(window_, false, true);
+        const bool confirmed = !path.empty() && MessageBoxW(window_,
+            L"将收藏以明文复制到所选目录，并把其中及子文件夹中的 Markdown 文件加入收藏。旧目录保留为备份。继续吗？",
+            L"更换收藏文件夹", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES;
+        busy_ = false;
+        if (confirmed && syncNotes(true)) {
+            const bool ok = store_.changeFavoritesFolder(path);
+            report(ok, L"已更换收藏文件夹。", L"更换失败，请检查目录权限或同名文件。");
+            if (ok) { watchNotes(); syncNotes(true); }
+        }
+        break;
+    }
+    case syncNotesId:
+        if (syncNotes(true)) {
+            status(L"已同步收藏文件。");
+        }
+        break;
     case exportId:
     case importId: {
         const bool save = command == exportId;
@@ -1344,7 +2505,7 @@ void App::doCommand(int command) {
         const auto path = chooseLibraryFile(window_, save);
         busy_ = false;
         if (!path.empty()) {
-            const bool ok = save ? store_.exportLibrary(path) : store_.importLibrary(path);
+            const bool ok = save ? syncNotes(true) && store_.exportLibrary(path) : store_.importLibrary(path);
             if (ok && !save) {
                 rebuildCollections();
                 rebuildList();
@@ -1357,8 +2518,12 @@ void App::doCommand(int command) {
     case helpId:
         busy_ = true;
         MessageBoxW(window_, L"Ctrl+Alt+V  打开 CopiPop\n"
-            L"Enter  粘贴选中条目；Ctrl+Enter  纯文本粘贴\n"
+            L"Enter  粘贴选中条目    Ctrl+Enter  纯文本粘贴\n"
+            L"Ctrl+C  复制单条    Ctrl+A  全选当前列表\n"
             L"Ctrl+F  查找剪贴或输入短语缩写，按 Enter 粘贴\n"
+            L"Ctrl+N  新建短语    Ctrl+M  新建 Markdown\n"
+            L"Ctrl+E  编辑选中条目    Ctrl+S  保存\n"
+            L"Markdown 编辑时 Ctrl+P  切换预览\n"
             L"Ctrl / Shift 多选，可合并或设为顺序粘贴队列\n"
             L"Ctrl+Alt+B  逐条粘贴队列\n"
             L"Ctrl+Alt+Shift+1–9  粘贴槽位\n"
@@ -1392,20 +2557,19 @@ void App::show(bool reset) {
     }
     bool refresh = std::exchange(contentDirty_, false);
     if (refresh) rebuildCollections();
-    if (!IsWindowVisible(window_) && searchOpen_) {
+    if (!IsWindowVisible(window_) || reset) {
+        if (expanded_) setExpanded(false);
         closeSearch();
-        refresh = true;
     }
     if (reset) {
         favoritesOnly_ = false;
         resetFilters();
-        closeSearch();
         SendMessageW(list_, LB_SETSEL, FALSE, -1);
         rebuildList(store_.items().empty() ? 0 : store_.items().front().id);
     } else if (refresh) rebuildList();
     ShowWindow(window_, IsIconic(window_) ? SW_RESTORE : SW_SHOW);
     SetForegroundWindow(window_);
-    if (searchOpen_) openSearch();
+    if (GetWindowTextLengthW(search_) && !expanded_) openSearch();
     else focusList();
 }
 
@@ -1422,9 +2586,13 @@ bool App::handleInput(const MSG& message) {
     const auto focus = GetFocus();
     const bool control = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
     if (key == VK_ESCAPE) {
-        if (searchOpen_) {
+        if (groupDrag_) { endGroupDrag(); return true; }
+        if (expanded_) {
+            setExpanded(false);
+            return true;
+        }
+        if (searching_) {
             closeSearch();
-            rebuildList();
             focusList();
             return true;
         }
@@ -1437,15 +2605,16 @@ bool App::handleInput(const MSG& message) {
         if (key == VK_UP) navigate(-1);
         return true;
     }
-    if (key == VK_RETURN && (focus == search_ || focus == list_)) {
+    if (key == VK_RETURN && (focus == search_ || focus == list_ || (expanded_ && focus == expand_))) {
         if (focus == search_ && !control) {
             const auto query = fold(trim(controlText(search_)));
             if (!query.empty()) {
-                for (const auto& item : store_.items()) {
-                    if (item.keyword.empty() || fold(item.keyword) != query) continue;
+                for (const auto& row : visible_) {
+                    const auto* item = find(row.id);
+                    if (!item || item->keyword.empty() || fold(item->keyword) != query) continue;
                     Payload payload;
-                    if (payloadFor(item.id, false, payload)) publish(std::move(payload), previous_, false);
-                    else status(L"无法读取该短语。");
+                    if (payloadFor(row.id, false, payload)) publish(std::move(payload), previous_, false);
+                    else status(L"无法读取该短语。", true);
                     return true;
                 }
             }
@@ -1453,11 +2622,35 @@ bool App::handleInput(const MSG& message) {
         pasteSelection(control, false);
         return true;
     }
+    // Owner-drawn buttons do not receive the default dialog Enter action.
+    if (key == VK_RETURN && focus && IsChild(window_, focus) && IsWindowEnabled(focus) &&
+        (SendMessageW(focus, WM_GETDLGCODE, 0, 0) & DLGC_BUTTON)) {
+        SendMessageW(focus, BM_CLICK, 0, 0);
+        return true;
+    }
     if (focus == list_ && (key == VK_DELETE || (control && key == 'C'))) {
         doCommand(key == VK_DELETE ? eraseId : copyId);
         return true;
     }
-    if (control && key == 'F') {
+    if (control && (key == 'M' || key == 'E') && !(GetKeyState(VK_MENU) & 0x8000)) {
+        doCommand(key == 'M' ? newMarkdownId : editId);
+        return true;
+    }
+    if (control && !(GetKeyState(VK_MENU) & 0x8000)) {
+        if (key == 'N') { doCommand(newId); return true; }
+        if (key == 'A') {
+            if (focus == list_) {
+                SendMessageW(list_, LB_SETSEL, TRUE, -1);
+                preview();
+                return true;
+            }
+            if (focus == search_ || focus == body_ || focus == markdown_) {
+                SendMessageW(focus, EM_SETSEL, 0, -1);
+                return true;
+            }
+        }
+    }
+    if (control && key == 'F' && !(GetKeyState(VK_MENU) & 0x8000)) {
         openSearch();
         return true;
     }
@@ -1470,8 +2663,40 @@ LRESULT App::process(UINT message, WPARAM wParam, LPARAM lParam) {
         return 0;
     }
     switch (message) {
+    case WM_NCCALCSIZE:
+        if (wParam) {
+            // Keep the system resize borders, replacing just the caption with the app header.
+            auto& client = reinterpret_cast<NCCALCSIZE_PARAMS*>(lParam)->rgrc[0];
+            const auto top = client.top;
+            const auto left = client.left;
+            DefWindowProcW(window_, message, wParam, lParam);
+            client.top = top + (IsZoomed(window_) ? client.left - left : 0);
+            return 0;
+        }
+        break;
+    case WM_NCHITTEST: {
+        POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+        ScreenToClient(window_, &pt);
+        RECT bounds{};
+        GetClientRect(window_, &bounds);
+        if (!IsZoomed(window_) && pt.y >= 0 && pt.y < u(6)) {
+            if (pt.x < u(8)) return HTTOPLEFT;
+            if (pt.x >= bounds.right - u(8)) return HTTOPRIGHT;
+            return HTTOP;
+        }
+        if (!PtInRect(&bounds, pt)) break;
+        if (searching_ && !expanded_ && PtInRect(&searchBox_, pt)) return HTCLIENT;
+        if (pt.y < u(43) || (!expanded_ && pt.x < sidebar_.right && pt.y < listBox_.top)) {
+            if (ChildWindowFromPointEx(window_, pt, CWP_SKIPINVISIBLE) == window_) return HTCAPTION;
+        }
+        return HTCLIENT;
+    }
+    case WM_NCACTIVATE:
+        return DefWindowProcW(window_, WM_NCACTIVATE, wParam, -1);
     case WM_CREATE:
         initialize();
+        SetWindowPos(window_, nullptr, 0, 0, 0, 0,
+            SWP_NOZORDER | SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_FRAMECHANGED);
         return 0;
     case WM_DPICHANGED: {
         alignHistory();
@@ -1484,22 +2709,61 @@ LRESULT App::process(UINT message, WPARAM wParam, LPARAM lParam) {
     }
     case WM_GETMINMAXINFO: {
         auto* info = reinterpret_cast<MINMAXINFO*>(lParam);
-        info->ptMinTrackSize.x = u(680);
-        info->ptMinTrackSize.y = u(442);
+        // Keep the content area usable even when the OS resize frame has
+        // different scaling from the client (e.g. during a monitor change).
+        const auto systemDpi = GetDpiForWindow(window_);
+        const int border = GetSystemMetricsForDpi(SM_CXSIZEFRAME, systemDpi) +
+                           GetSystemMetricsForDpi(SM_CXPADDEDBORDER, systemDpi);
+        info->ptMinTrackSize.x = u(664) + 2 * border;
+        info->ptMinTrackSize.y = u(434) + border;
         return 0;
     }
     case WM_SIZE:
         if (search_ && wParam != SIZE_MINIMIZED) {
             layout();
+            const auto action = IsZoomed(window_) ? L"还原" : L"最大化";
+            if (controlText(maximize_) != action) {
+                SetWindowTextW(maximize_, action);
+                ui::tip(tips_, maximize_, action, true);
+            }
             preview();
         }
         return 0;
     case WM_SHOWWINDOW:
-        if (!wParam) historyViewport_.releaseBuffer();
+        if (!wParam) {
+            if (groupDrag_) endGroupDrag();
+            historyViewport_.releaseBuffer();
+            if (image_) DeleteObject(std::exchange(image_, nullptr));
+            imageId_ = 0;
+            searchIndex_.begin(L"", store_.revision());
+            thumbnails_.request(window_, thumbnailsReadyMessage, u(thumbnailSize), {});
+        } else if (search_) {
+            layout();
+            preview();
+        }
         break;
-    case WM_PAINT:
-        draw();
+    case WM_PRINTCLIENT:
+        if (wParam) draw(reinterpret_cast<HDC>(wParam));
         return 0;
+    case WM_PAINT: {
+        PAINTSTRUCT paint{};
+        auto dc = BeginPaint(window_, &paint);
+        auto& r = paint.rcPaint;
+        const int w = r.right - r.left, h = r.bottom - r.top;
+        auto buffer = w > 0 && h > 0 ? CreateCompatibleDC(dc) : nullptr;
+        auto bitmap = buffer ? CreateCompatibleBitmap(dc, w, h) : nullptr;
+        if (bitmap) {
+            auto previous = SelectObject(buffer, bitmap);
+            SetViewportOrgEx(buffer, -r.left, -r.top, nullptr);
+            draw(buffer);
+            BitBlt(dc, r.left, r.top, w, h, buffer, r.left, r.top, SRCCOPY);
+            SelectObject(buffer, previous);
+            DeleteObject(bitmap);
+        } else draw(dc);
+        if (buffer) DeleteDC(buffer);
+        EndPaint(window_, &paint);
+        return 0;
+    }
     case WM_ERASEBKGND:
         return 1;
     case WM_CTLCOLORLISTBOX:
@@ -1507,8 +2771,8 @@ LRESULT App::process(UINT message, WPARAM wParam, LPARAM lParam) {
     case WM_CTLCOLORSTATIC: {
         const auto control = reinterpret_cast<HWND>(lParam);
         HDC dc = reinterpret_cast<HDC>(wParam);
-        const auto color = control == feedback_ ? brand::preview : panel;
-        SetTextColor(dc, control == feedback_ ? muted : ink);
+        const auto color = panel;
+        SetTextColor(dc, control == feedback_ ? (feedbackProblem_ ? danger : muted) : ink);
         SetBkColor(dc, color);
         SetDCBrushColor(dc, color);
         return reinterpret_cast<LRESULT>(GetStockObject(DC_BRUSH));
@@ -1529,8 +2793,32 @@ LRESULT App::process(UINT message, WPARAM wParam, LPARAM lParam) {
         SetTimer(window_, captureTimer, 22, nullptr);
         return 0;
     case WM_TIMER:
-        if (wParam == captureTimer) capture();
+        if (wParam == dragTimer && groupDrag_) {
+            POINT pt{};
+            GetCursorPos(&pt);
+            ScreenToClient(tree_.window, &pt);
+            RECT box{};
+            GetClientRect(tree_.window, &box);
+            if (PtInRect(&box, pt)) {
+                if (pt.y < u(12) || pt.y > box.bottom-u(12))
+                    SendMessageW(tree_.window, WM_VSCROLL, pt.y < u(12) ? SB_LINEUP : SB_LINEDOWN, 0);
+                else if (groupDrag_->hover && GetTickCount64() - groupDrag_->since > 550)
+                    TreeView_Expand(tree_.window, groupDrag_->hover, TVE_EXPAND);
+                MapWindowPoints(tree_.window, window_, &pt, 1);
+                trackGroupDrag(pt, false);
+            }
+            return 0;
+        }
+        if (wParam == notesTimer) {
+            if (!busy_ && !groupDrag_ && IsWindowVisible(window_) && std::exchange(contentDirty_, false)) {
+                rebuildCollections();
+                rebuildList();
+            }
+            syncNotes(false);
+        }
+        else if (wParam == captureTimer) capture();
         else if (wParam == pasteTimer) finishPaste();
+        else if (wParam == feedbackTimer) status(L"");
         else if (wParam == updateCheckTimer) {
             SetTimer(window_, updateCheckTimer, updateCheckInterval, nullptr);
             checkUpdates();
@@ -1540,6 +2828,9 @@ LRESULT App::process(UINT message, WPARAM wParam, LPARAM lParam) {
         return 0;
     case updateReadyMessage:
         handleUpdateResult();
+        return 0;
+    case thumbnailsReadyMessage:
+        if (thumbnails_.collect() && IsWindowVisible(list_)) InvalidateRect(list_, nullptr, FALSE);
         return 0;
     case WM_HOTKEY: {
         if (busy_) return 0;
@@ -1566,31 +2857,54 @@ LRESULT App::process(UINT message, WPARAM wParam, LPARAM lParam) {
         return 0;
     case WM_ACTIVATE:
         if (LOWORD(wParam) != WA_INACTIVE) {
+            if (!busy_ && list_) syncNotes(false);
             if (auto previous = externalTarget(reinterpret_cast<HWND>(lParam), window_)) previous_ = previous;
         }
+        break;
+    case WM_NOTIFY:
+        if (lParam && reinterpret_cast<NMHDR*>(lParam)->hwndFrom == tree_.window)
+            return treeNotify(*reinterpret_cast<NMHDR*>(lParam));
+        break;
+    case WM_MOUSEMOVE:
+    case WM_LBUTTONUP:
+        if (groupDrag_) {
+            trackGroupDrag({GET_X_LPARAM(lParam),GET_Y_LPARAM(lParam)}, message == WM_LBUTTONUP);
+            return 0;
+        }
+        break;
+    case WM_CAPTURECHANGED:
+    case WM_CANCELMODE:
+        if (groupDrag_) endGroupDrag();
         break;
     case WM_COMMAND: {
         const auto id = LOWORD(wParam);
         const auto event = HIWORD(wParam);
-        if (id == searchId && event == EN_CHANGE && searchOpen_) rebuildList();
-        else if (id == listId && event == LBN_SELCHANGE) preview();
-        else if (id == listId && event == LBN_DBLCLK) pasteSelection(false, false);
+        if (id == searchId && event == EN_CHANGE) rebuildList();
+        else if (id == searchId && (event == EN_SETFOCUS || event == EN_KILLFOCUS))
+            InvalidateRect(window_, &searchBox_, FALSE);
+        else if (id == listId && event == LBN_SELCHANGE) {
+            if (!feedbackText_.empty()) status(L"");
+            else preview();
+        }
+        else if (id == listId && event == LBN_DBLCLK && !busy_) {
+            if (favoritesOnly_) copyClip(current(), true);
+            else pasteSelection(false, false);
+        }
         else if (id >= newId && !busy_) doCommand(id);
         return 0;
     }
     case WM_CONTEXTMENU:
+        if (reinterpret_cast<HWND>(wParam) == tree_.window && !busy_) {
+            groupMenu({GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)});
+            return 0;
+        }
         if (reinterpret_cast<HWND>(wParam) == list_) {
             POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
             if (point.x != -1 || point.y != -1) {
                 ScreenToClient(list_, &point);
-                const auto item = SendMessageW(list_, LB_ITEMFROMPOINT, 0, MAKELPARAM(point.x, point.y));
-                const auto index = LOWORD(item);
-                if (!HIWORD(item) && index < visible_.size() && SendMessageW(list_, LB_GETSEL, index, 0) <= 0) {
-                    SendMessageW(list_, LB_SETSEL, FALSE, -1);
-                    SendMessageW(list_, LB_SETCARETINDEX, index, FALSE);
-                    SendMessageW(list_, LB_SETSEL, TRUE, index);
-                    preview();
-                }
+                const auto index = hitRow(point);
+                if (index < 0) return 0;
+                if (SendMessageW(list_, LB_GETSEL, index, 0) <= 0) selectRow(index);
             }
             actions(list_, true);
             return 0;
@@ -1598,6 +2912,10 @@ LRESULT App::process(UINT message, WPARAM wParam, LPARAM lParam) {
         break;
     case WM_LBUTTONDOWN: {
         POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+        if (!expanded_ && searching_ && PtInRect(&searchBox_, point)) {
+            openSearch();
+            return 0;
+        }
         const auto id = current();
         const bool inPreview = PtInRect(&previewBox_, point) != FALSE;
         ClientToScreen(window_, &point);
@@ -1618,9 +2936,12 @@ LRESULT App::process(UINT message, WPARAM wParam, LPARAM lParam) {
         return 0;
     case WM_DESTROY:
         closing_ = true;
+        KillTimer(window_, notesTimer);
+        if (notesWatch_ != INVALID_HANDLE_VALUE) FindCloseChangeNotification(notesWatch_);
+        thumbnails_.stop();
         KillTimer(window_, updateCheckTimer);
         KillTimer(window_, updateApplyTimer);
-        notifyTray(false);
+        if (tray_.hWnd) notifyTray(false);
         if (listen_) RemoveClipboardFormatListener(window_);
         for (const auto key : {paletteHotkey, queueHotkey}) UnregisterHotKey(window_, key);
         for (int slot = 1; slot <= 9; ++slot) {
@@ -1628,7 +2949,9 @@ LRESULT App::process(UINT message, WPARAM wParam, LPARAM lParam) {
             UnregisterHotKey(window_, saveSlotHotkey + slot);
         }
         if (image_) DeleteObject(image_);
-        for (auto font : {font_, strong_, small_}) if (font) DeleteObject(font);
+        for (auto font : {font_, strong_, small_, heading_, wordmark_, glyph_, glyphSmall_, bodyFont_,
+                          section_, rowFont_, tileFont_})
+            if (font) DeleteObject(font);
         PostQuitMessage(0);
         return 0;
     }
@@ -1651,7 +2974,7 @@ std::filesystem::path dataPath() {
 }  // namespace
 }  // namespace clipnest
 
-int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
+int WINAPI wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE, _In_ PWSTR, _In_ int) {
     using namespace clipnest;
     if (const auto result = handleUpdateCommand()) return *result;
     struct MutexHandle {
@@ -1661,7 +2984,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     if (!guard.handle) return 1;
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
         if (auto existing = FindWindowW(windowClass, nullptr)) {
-            AllowSetForegroundWindow(ASFW_ANY);
+            DWORD owner = 0;
+            GetWindowThreadProcessId(existing, &owner);
+            if (owner) AllowSetForegroundWindow(owner);
             PostMessageW(existing, revealMessage, 0, 0);
         }
         return 0;
@@ -1684,6 +3009,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         if (SUCCEEDED(ole)) OleUninitialize();
         return 1;
     }
+    app.startMonitoring();
     app.show(false);
     MSG message{};
     int result;

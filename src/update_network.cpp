@@ -1,4 +1,5 @@
 #include "update_network.h"
+#include "update_version.h"
 
 #include <windows.h>
 #include <bcrypt.h>
@@ -11,6 +12,7 @@
 
 #include <algorithm>
 #include <array>
+#include <vector>
 #include <cmath>
 
 namespace clipnest {
@@ -25,34 +27,14 @@ constexpr wchar_t latestUrl[] = L"https://api.github.com/repos/JavaYIC/CopiPop-W
 constexpr wchar_t releasePrefix[] = L"https://github.com/JavaYIC/CopiPop-Windows/releases/download/";
 constexpr wchar_t executableName[] = L"CopiPop.exe";
 constexpr size_t maxMetadataBytes = 256 * 1024;
-constexpr uint64_t maxUpdateBytes = 16 * 1024 * 1024;
+using updates::maxUpdateBytes;
 constexpr ULONGLONG requestBudgetMs = 25'000;
 constexpr ULONGLONG downloadBudgetMs = 60'000;
 
-using Version = std::array<unsigned, 3>;
+using updates::Version;
+using updates::parseVersion;
 using Digest = std::array<UCHAR, 32>;
 
-std::optional<Version> parseVersion(std::wstring_view text)
-{
-    Version result{};
-    for (size_t i = 0; i < result.size(); ++i) {
-        const auto dot = text.find(L'.');
-        const auto part = text.substr(0, dot);
-        if (part.empty() || part.size() > 5 || (part.size() > 1 && part.front() == L'0'))
-            return {};
-        for (const wchar_t ch : part) {
-            if (ch < L'0' || ch > L'9')
-                return {};
-            result[i] = result[i] * 10 + static_cast<unsigned>(ch - L'0');
-        }
-        if (result[i] > 65535)
-            return {};
-        if (dot == std::wstring_view::npos)
-            return i > 0 ? std::optional<Version>{result} : std::nullopt;
-        text.remove_prefix(dot + 1);
-    }
-    return {};
-}
 
 std::wstring versionText(const Version& version)
 {
@@ -352,7 +334,7 @@ private:
 
 std::filesystem::path tempExecutable()
 {
-    std::array<wchar_t, 32768> folder{};
+    std::wstring folder(32768, L'\0');
     const DWORD length = GetTempPathW(static_cast<DWORD>(folder.size()), folder.data());
     GUID id{};
     wchar_t name[39]{};
@@ -366,7 +348,7 @@ bool readDownload(HttpRequest& request, HANDLE file, const UpdateRelease& update
     Sha256 hash;
     if (!hash.start())
         return false;
-    std::array<UCHAR, 16384> buffer{};
+    std::vector<UCHAR> buffer(16384);
     for (uint64_t written = 0;;) {
         DWORD received = 0;
         if (!request.read(buffer.data(), static_cast<DWORD>(buffer.size()), received))
@@ -456,7 +438,7 @@ bool verifyUpdateFile(const std::filesystem::path& file, const UpdateRelease& re
     Sha256 hash;
     if (!hash.start())
         return false;
-    std::array<UCHAR, 16384> buffer{};
+    std::vector<UCHAR> buffer(16384);
     for (uint64_t read = 0;;) {
         DWORD received = 0;
         if (!ReadFile(input.get(), buffer.data(), static_cast<DWORD>(buffer.size()), &received, nullptr))
