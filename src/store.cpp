@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <climits>
 #include <cstring>
 #include <fstream>
 #include <map>
@@ -350,7 +351,12 @@ bool Store::open() {
             "ON DELETE CASCADE, filename TEXT NOT NULL COLLATE NOCASE UNIQUE);"
             "CREATE TABLE IF NOT EXISTS favorite_file_ids(clip_id INTEGER PRIMARY KEY REFERENCES favorite_notes(clip_id) "
             "ON DELETE CASCADE, identity TEXT NOT NULL);"
-            "CREATE TABLE IF NOT EXISTS favorite_config(id INTEGER PRIMARY KEY CHECK(id=1),folder TEXT NOT NULL);";
+            "CREATE TABLE IF NOT EXISTS favorite_config(id INTEGER PRIMARY KEY CHECK(id=1),folder TEXT NOT NULL);"
+            "CREATE TABLE IF NOT EXISTS open_hotkeys(id INTEGER PRIMARY KEY CHECK(id=1),"
+            "history INTEGER NOT NULL,favorites INTEGER NOT NULL);"
+            "CREATE TABLE IF NOT EXISTS favorite_view(id INTEGER PRIMARY KEY CHECK(id=1),"
+            "group_name TEXT NOT NULL,root_only INTEGER NOT NULL,selected_id INTEGER NOT NULL,"
+            "top_id INTEGER NOT NULL,row_offset INTEGER NOT NULL,preview_offset INTEGER NOT NULL);";
         if (execute(db_, schema) && refresh()) {
             favorites_ = folder_ / L"Favorites";
             Statement config(db_, "SELECT folder FROM favorite_config WHERE id=1");
@@ -378,6 +384,50 @@ bool Store::openReadOnly() {
     if (db_) sqlite3_close(db_);
     db_ = nullptr;
     return false;
+}
+
+OpenHotkeys Store::openHotkeys() const {
+    Statement row(db_, "SELECT history,favorites FROM open_hotkeys WHERE id=1");
+    if (!row || row.step() != SQLITE_ROW) return defaultOpenKeys;
+    OpenHotkeys keys{};
+    for (int i = 0; i < 2; ++i) {
+        const auto n = row.number(i);
+        if (n <= 0 || n > 0xfff) return defaultOpenKeys;
+        keys[i] = {static_cast<UINT>(n >> 8), static_cast<UINT>(n & 255)};
+    }
+    return hotkeyError(keys) ? defaultOpenKeys : keys;
+}
+
+bool Store::saveOpenHotkeys(const OpenHotkeys& keys) {
+    if (hotkeyError(keys)) return false;
+    Statement save(db_, "INSERT OR REPLACE INTO open_hotkeys(id,history,favorites) VALUES(1,?,?)");
+    return save && save.bind(1, keys[0].value()) && save.bind(2, keys[1].value()) && save.step() == SQLITE_DONE;
+}
+
+FavoriteView Store::favoriteView() const {
+    if (!db_) return {};
+    Statement row(db_, "SELECT group_name,root_only,selected_id,top_id,row_offset,preview_offset "
+                       "FROM favorite_view WHERE id=1");
+    if (!row || row.step() != SQLITE_ROW) return {};
+    const auto root = row.number(1), selected = row.number(2), top = row.number(3);
+    const auto offset = row.number(4), preview = row.number(5);
+    if ((root != 0 && root != 1) || selected < 0 || top < 0 ||
+        offset < 0 || offset > INT_MAX || preview < 0 || preview > INT_MAX) return {};
+    auto group = row.text(0);
+    if (!validGroup(group) || (root && !group.empty())) return {};
+    return {std::move(group), root != 0, static_cast<uint64_t>(selected), static_cast<uint64_t>(top),
+            static_cast<int>(offset), static_cast<int>(preview)};
+}
+
+bool Store::saveFavoriteView(const FavoriteView& view) {
+    constexpr uint64_t maxId = INT64_MAX;
+    if (!db_ || !validGroup(view.group) || (view.rootOnly && !view.group.empty()) ||
+        view.selected > maxId || view.top > maxId || view.offset < 0 || view.preview < 0) return false;
+    Statement row(db_, "INSERT OR REPLACE INTO favorite_view(id,group_name,root_only,selected_id,top_id,"
+                       "row_offset,preview_offset) VALUES(1,?,?,?,?,?,?)");
+    return row && row.bind(1, view.group) && row.bind(2, view.rootOnly) &&
+           row.bind(3, static_cast<int64_t>(view.selected)) && row.bind(4, static_cast<int64_t>(view.top)) &&
+           row.bind(5, view.offset) && row.bind(6, view.preview) && row.step() == SQLITE_DONE;
 }
 
 bool Store::refresh() {

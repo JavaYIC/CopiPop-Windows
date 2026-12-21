@@ -508,6 +508,102 @@ bool editClip(HWND owner, const Clip& clip, const std::wstring& body, bool edita
     return editor.accepted;
 }
 
+namespace {
+constexpr wchar_t keySettingsHint[] = L"保存后立即生效。打开收藏后，再按一次相同快捷键即可收起。";
+constexpr int modifierFields[] = {313, 317};
+constexpr int keyFields[] = {315, 319};
+struct KeySettings {
+    const OpenHotkeys& initial;
+    const ApplyOpenKeys& apply;
+    bool error = false;
+};
+
+void showKeySettings(HWND window, const OpenHotkeys& keys) {
+    const auto select = [](HWND combo, UINT value) {
+        const auto count = SendMessageW(combo, CB_GETCOUNT, 0, 0);
+        for (int i = 0; i < count; ++i) {
+            if (SendMessageW(combo, CB_GETITEMDATA, i, 0) == value) {
+                SendMessageW(combo, CB_SETCURSEL, i, 0);
+                break;
+            }
+        }
+    };
+    for (size_t row = 0; row < keys.size(); ++row) {
+        select(GetDlgItem(window, modifierFields[row]), keys[row].modifiers);
+        select(GetDlgItem(window, keyFields[row]), keys[row].key);
+    }
+}
+
+INT_PTR CALLBACK keySettingsProc(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_INITDIALOG) {
+        SetWindowLongPtrW(window, DWLP_USER, lp);
+        auto& form = *reinterpret_cast<KeySettings*>(lp);
+        const auto add = [](HWND combo, const std::wstring& label, UINT data) {
+            const auto index = SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
+            if (index >= 0) SendMessageW(combo, CB_SETITEMDATA, index, data);
+        };
+        for (int row = 0; row < 2; ++row) {
+            const auto modifiers = GetDlgItem(window, modifierFields[row]);
+            const auto mainKey = GetDlgItem(window, keyFields[row]);
+            ui::accessibleName(modifiers, row ? L"打开收藏的修饰键" : L"打开历史的修饰键");
+            ui::accessibleName(mainKey, row ? L"打开收藏的主键" : L"打开历史的主键");
+            for (auto mods : modifierChoices) add(modifiers, mods ? modifierName(mods) : L"无", mods);
+            for (UINT key = 1; key <= 255; ++key) {
+                const auto label = mainKeyName(key);
+                if (!label.empty()) add(mainKey, label, key);
+            }
+        }
+        for (int id : {IDOK, IDCANCEL, 321}) SetWindowSubclass(GetDlgItem(window, id), ui::trackButton, id, 0);
+        showKeySettings(window, form.initial);
+        SetDlgItemTextW(window, 320, keySettingsHint);
+        return TRUE;
+    }
+    auto state = reinterpret_cast<KeySettings*>(GetWindowLongPtrW(window, DWLP_USER));
+    if (!state) return FALSE;
+    if (msg == WM_DRAWITEM) {
+        drawButton(*reinterpret_cast<DRAWITEMSTRUCT*>(lp),
+            reinterpret_cast<HFONT>(SendMessageW(window, WM_GETFONT, 0, 0)), static_cast<int>(GetDpiForWindow(window)));
+        return TRUE;
+    }
+    if (msg == WM_CTLCOLORDLG || msg == WM_CTLCOLORSTATIC) {
+        const auto dc = reinterpret_cast<HDC>(wp);
+        const int id = GetDlgCtrlID(reinterpret_cast<HWND>(lp));
+        SetTextColor(dc, id == 311 ? brand::accent : id == 320 ? (state->error ? brand::danger : brand::muted) : brand::ink);
+        SetBkColor(dc, brand::panel);
+        return reinterpret_cast<INT_PTR>(GetStockObject(WHITE_BRUSH));
+    }
+    if (msg != WM_COMMAND) return FALSE;
+    const int id = LOWORD(wp);
+    if (id == IDCANCEL) { EndDialog(window, IDCANCEL); return TRUE; }
+    if (id == 321) showKeySettings(window, defaultOpenKeys);
+    else if (id != IDOK && HIWORD(wp) != CBN_SELCHANGE) return FALSE;
+    const auto read = [window](int field) {
+        const auto combo = GetDlgItem(window, field);
+        const auto index = SendMessageW(combo, CB_GETCURSEL, 0, 0);
+        return static_cast<UINT>(SendMessageW(combo, CB_GETITEMDATA, index, 0));
+    };
+    OpenHotkeys keys{};
+    for (size_t row = 0; row < keys.size(); ++row)
+        keys[row] = {read(modifierFields[row]), read(keyFields[row])};
+    std::wstring error;
+    if (const auto invalid = hotkeyError(keys)) error = invalid;
+    else if (id == IDOK) {
+        error = state->apply(keys);
+        if (error.empty()) { EndDialog(window, IDOK); return TRUE; }
+    }
+    state->error = !error.empty();
+    SetDlgItemTextW(window, 320, state->error ? error.c_str() : keySettingsHint);
+    if (state->error) NotifyWinEvent(EVENT_OBJECT_LIVEREGIONCHANGED, GetDlgItem(window, 320), OBJID_CLIENT, CHILDID_SELF);
+    return TRUE;
+}
+} // namespace
+
+bool editOpenKeys(HWND owner, const OpenHotkeys& keys, const ApplyOpenKeys& apply) {
+    KeySettings form{keys, apply};
+    return DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(310), owner,
+                           keySettingsProc, reinterpret_cast<LPARAM>(&form)) == IDOK;
+}
+
 struct GroupEdit { std::wstring& name; const std::wstring& parent; };
 
 static void drawGroup(HWND form, HDC dc) {

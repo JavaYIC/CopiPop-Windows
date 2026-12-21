@@ -66,6 +66,40 @@ static void newestSource(const fs::path& root) {
     CHECK(saved == 2 && store.find(2)->source == L"msedge.exe" && store.find(1)->source == manualSource);
 }
 
+static void openingKeys(const fs::path& root) {
+    Store store(root);
+    CHECK(store.open());
+    const auto defaults = store.openHotkeys();
+    CHECK(hotkeyName(defaults[0]) == L"Ctrl+Alt+V" && hotkeyName(defaults[1]) == L"Ctrl+Alt+F");
+    CHECK(!store.saveOpenHotkeys({defaults[1], defaults[1]}));
+    CHECK(!store.saveOpenHotkeys({{{MOD_CONTROL, 'V'}, {MOD_ALT, 'F'}}}));
+    CHECK(!store.saveOpenHotkeys({{{0, 'A'}, {MOD_ALT, 'F'}}}));
+    CHECK(!store.saveOpenHotkeys({{{MOD_CONTROL | MOD_ALT | MOD_SHIFT, VK_F9}, {MOD_ALT, 'F'}}}));
+    CHECK(store.saveOpenHotkeys({{{MOD_WIN | MOD_SHIFT, 'V'}, {0, VK_F8}}}));
+    CHECK(hotkeyName(store.openHotkeys()[0]) == L"Win+Shift+V" && hotkeyName(store.openHotkeys()[1]) == L"F8");
+    CHECK(store.saveOpenHotkeys(defaultOpenKeys));
+    CHECK(store.openHotkeys()[0].id() == defaults[0].id() && store.openHotkeys()[1].id() == defaults[1].id());
+}
+
+static void favoriteView(const fs::path& root) {
+    {
+        Store store(root);
+        CHECK(store.open());
+        const auto initial = store.favoriteView();
+        CHECK(initial.group.empty() && !initial.rootOnly && !initial.selected && !initial.top);
+        CHECK(store.saveFavoriteView({L"", true}));
+        CHECK(store.favoriteView().rootOnly);
+        CHECK(store.saveFavoriteView({L"快捷键\\编辑器", false, 12345678901ULL, 17, 5, 412}));
+        CHECK(!store.saveFavoriteView({L"..\\bad", false}));
+    }
+    Store reopened(root);
+    CHECK(reopened.open());
+    const auto view = reopened.favoriteView();
+    CHECK(view.group == L"快捷键\\编辑器" && !view.rootOnly && view.selected == 12345678901ULL);
+    CHECK(view.top == 17 && view.offset == 5 && view.preview == 412);
+    CHECK(reopened.items().empty() && !fs::exists(reopened.favoritesFolder()));
+}
+
 static void retention(const fs::path& root) {
     Store store(root);
     CHECK(store.open());
@@ -300,6 +334,8 @@ static void groupRelocation(const fs::path& root) {
 
 void storageTests(const fs::path& root) {
     newestSource(root / L"sources");
+    favoriteView(root / L"favorite-view");
+    openingKeys(root / L"opening-keys");
     rollback(root / L"rollback");
     retention(root / L"history");
     deletion(root / L"batch");

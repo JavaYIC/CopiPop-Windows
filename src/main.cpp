@@ -68,12 +68,14 @@ constexpr UINT_PTR dragTimer = 7;
 constexpr int openNotesId = 270, changeNotesId = 271, locateNoteId = 272, syncNotesId = 273;
 constexpr int createGroupId = 274, renameGroupId = 275, deleteGroupId = 276;
 constexpr int groupTreeId = 277, toggleGroupsId = 278, childGroupId = 279, addGroupId = 280;
-constexpr int paletteHotkey = 1, queueHotkey = 2, pasteSlotHotkey = 10, saveSlotHotkey = 30;
+constexpr int queueHotkey = 2, pasteSlotHotkey = 10, saveSlotHotkey = 30;
+constexpr int settingsId = 287;
+enum class Page { Resume, History, Favorites };
 constexpr int searchId = 101, listId = 106;
-constexpr int emptyActionId = 283, filterSummaryId = 284, filtersId = 285;
+constexpr int emptyActionId = 283, filterSummaryId = 284, filtersId = 285, showFavoritesId = 286;
 constexpr int newId = 201, moreId = 202, pasteId = 203, plainId = 204, editId = 205, pinId = 206;
 constexpr int copyId = 207, joinId = 208, queueId = 209, eraseId = 210, exportId = 211,
-              importId = 212, helpId = 213, exitId = 214, showId = 215,
+              importId = 212, helpId = 213, exitId = 214, showHistoryId = 215,
               newestId = 216, oldestId = 217, titleSortId = 218, upgradeId = 221,
               historyId = 222, favoritesId = 223, searchMenuId = 224, clearFiltersId = 225,
               bindId = 230, unbindId = 250, typeFilterId = 300, timeFilterId = 320, folderMenuId = 400;
@@ -253,7 +255,7 @@ public:
     void startMonitoring();
     HWND create(HINSTANCE instance);
     bool handleInput(const MSG& message);
-    void show(bool reset);
+    void show(Page page = Page::Resume);
 
 private:
     friend struct AppTests;
@@ -277,8 +279,15 @@ private:
     void paintHistory(HDC print = nullptr);
     void alignHistory(int pointerY = -1);
     void notifyTray(bool add);
+    void updateOpenKeyLabels(bool update);
+    std::wstring applyOpenKeys(const OpenHotkeys& next);
     void status(std::wstring value, bool problem = false);
     void rebuildCollections();
+    void refreshLibrary();
+    void selectPage(Page page, bool newest = false);
+    void hideAndReturnFocus();
+    void rememberFavorites();
+    void restoreFavoriteScroll();
     void refreshTree();
     void groupMenu(POINT screen);
     LRESULT treeNotify(const NMHDR& header);
@@ -350,6 +359,8 @@ private:
     ImageInfo imageInfo_{};
     UINT taskbarCreated_ = 0;
     NOTIFYICONDATAW tray_{};
+    OpenHotkeys openKeys_ = defaultOpenKeys;
+    std::array<bool, 2> registeredKeys_{};
     RECT listBox_{}, previewBox_{}, imageBox_{}, rail_{}, sidebar_{}, searchBox_{};
     int groupTop_ = 0, footerTop_ = 0;
     size_t pinnedCount_ = 0;
@@ -359,6 +370,7 @@ private:
     int dpi_ = 96;
     bool busy_ = false, closing_ = false, listen_ = false, hotkeysHealthy_ = true, contentDirty_ = false;
     bool expanded_ = false, favoritesOnly_ = false;
+    std::optional<FavoriteView> lastFavorites_;
     GroupTree tree_;
     HWND toggleGroups_ = nullptr, addGroup_ = nullptr;
     bool folded_ = false, rootOnly_ = false, favoriteLayout_ = true;
@@ -518,6 +530,8 @@ void App::initialize() {
         ui::tip(tips_, control, controlText(control).c_str());
     }
     ui::tip(tips_, copy_, L"复制 (Ctrl+C)");
+    openKeys_ = store_.openHotkeys();
+    updateOpenKeyLabels(false);
     ui::tip(tips_, queueButton_, L"设为顺序粘贴队列 (Ctrl+Alt+B 逐条粘贴)");
     fonts();
     layout();
@@ -532,13 +546,18 @@ void App::startMonitoring() {
     listen_ = AddClipboardFormatListener(window_) != FALSE;
 
     constexpr UINT common = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
-    hotkeysHealthy_ = RegisterHotKey(window_, paletteHotkey, common, 'V') != FALSE;
+    for (size_t i = 0; i < openKeys_.size(); ++i) {
+        const auto key = openKeys_[i];
+        registeredKeys_[i] = RegisterHotKey(window_, key.id(), key.modifiers | MOD_NOREPEAT, key.key) != FALSE;
+    }
     hotkeysHealthy_ &= RegisterHotKey(window_, queueHotkey, common, 'B') != FALSE;
     for (int slot = 1; slot <= 9; ++slot) {
         hotkeysHealthy_ &= RegisterHotKey(window_, pasteSlotHotkey + slot, common | MOD_SHIFT, '0' + slot) != FALSE;
         hotkeysHealthy_ &= RegisterHotKey(window_, saveSlotHotkey + slot, common | MOD_SHIFT, VK_F1 + slot - 1) != FALSE;
     }
     if (!listen_) status(L"未能开启剪贴板监听。", true);
+    else if (!registeredKeys_[0] || !registeredKeys_[1])
+        status(hotkeyName(openKeys_[registeredKeys_[0] ? 1 : 0]) + L" 不可用，请在设置中更换快捷键。", true);
     else if (!hotkeysHealthy_) status(L"部分全局快捷键已被其他软件占用，可以从托盘打开。", true);
     notifyTray(true);
     SetTimer(window_, updateCheckTimer, 1500, nullptr);
@@ -569,10 +588,8 @@ bool App::syncNotes(bool force) {
     if (notesWatch_ == INVALID_HANDLE_VALUE || !ok) watchNotes();
     notesRetryAt_ = ok && notesWatch_ != INVALID_HANDLE_VALUE ? 0 : GetTickCount64() + 5000;
     if (changed) {
-        if (IsWindowVisible(window_)) {
-            rebuildCollections();
-            rebuildList();
-        } else contentDirty_ = true;
+        if (IsWindowVisible(window_)) refreshLibrary();
+        else contentDirty_ = true;
     }
     if (!ok && (force || !retry) && !store_.pendingRemovals())
         status(L"部分收藏文件无法同步，请检查文件夹、容量或 UTF-8 编码。", true);
@@ -1254,19 +1271,57 @@ void App::alignHistory(int pointerY) {
     InvalidateRect(list_, nullptr, FALSE);
 }
 
+void App::updateOpenKeyLabels(bool update) {
+    const auto history = hotkeyName(openKeys_[0]), favorites = hotkeyName(openKeys_[1]);
+    ui::tip(tips_, history_, (L"打开历史 (" + history + L")").c_str(), update);
+    ui::tip(tips_, favorites_, (L"打开收藏，再按快捷键收起 (" + favorites + L")").c_str(), update);
+    wcscpy_s(tray_.szTip, (L"CopiPop · 历史 " + history + L" · 收藏 " + favorites).c_str());
+    if (update && tray_.hWnd) Shell_NotifyIconW(NIM_MODIFY, &tray_);
+}
+
+std::wstring App::applyOpenKeys(const OpenHotkeys& next) {
+    if (const auto error = hotkeyError(next)) return error;
+    // Keep existing registrations until both new chords and the database write
+    // succeed. Reusing a chord also allows swapping the two pages without a gap.
+    std::array<bool, 2> acquired{};
+    std::wstring error;
+    for (size_t i = 0; i < next.size(); ++i) {
+        const auto key = next[i];
+        if ((registeredKeys_[0] && key.id() == openKeys_[0].id()) ||
+            (registeredKeys_[1] && key.id() == openKeys_[1].id())) continue;
+        if (!RegisterHotKey(window_, key.id(), key.modifiers | MOD_NOREPEAT, key.key)) {
+            error = hotkeyName(key) + L" 已被占用或系统保留，请换一个组合。";
+            break;
+        }
+        acquired[i] = true;
+    }
+    if (error.empty() && !store_.saveOpenHotkeys(next)) error = L"无法保存设置，请检查数据目录是否可写。";
+    if (!error.empty()) {
+        for (size_t i = 0; i < next.size(); ++i)
+            if (acquired[i]) UnregisterHotKey(window_, next[i].id());
+        return error;
+    }
+    for (size_t i = 0; i < openKeys_.size(); ++i) {
+        const int id = openKeys_[i].id();
+        if (registeredKeys_[i] && id != next[0].id() && id != next[1].id()) UnregisterHotKey(window_, id);
+    }
+    openKeys_ = next;
+    registeredKeys_.fill(true);
+    updateOpenKeyLabels(true);
+    return {};
+}
+
 void App::notifyTray(bool add) {
     if (!add) {
         Shell_NotifyIconW(NIM_DELETE, &tray_);
         return;
     }
-    tray_ = {};
     tray_.cbSize = sizeof(tray_);
     tray_.hWnd = window_;
     tray_.uID = 1;
     tray_.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     tray_.uCallbackMessage = trayMessage;
     tray_.hIcon = icon_;
-    wcscpy_s(tray_.szTip, L"CopiPop · Ctrl+Alt+V");
     Shell_NotifyIconW(NIM_ADD, &tray_);
 }
 
@@ -1701,7 +1756,7 @@ void App::preview() {
             emptyHint_ = L"点击记录上的星标，或新建一条常用短语。";
         } else {
             previewTitle_ = L"剪贴历史为空";
-            emptyHint_ = L"复制文字或图片后，按 Ctrl+Alt+V 随时查看。";
+            emptyHint_ = L"复制文字或图片后，按 " + hotkeyName(openKeys_[0]) + L" 随时查看。";
         }
         if (controlText(emptyAction_) != action) SetWindowTextW(emptyAction_, action);
     }
@@ -1854,12 +1909,8 @@ void App::capture() {
         break;
     case CaptureResult::Captured:
         if (store_.capture(std::move(clip), std::move(payload))) {
-            if (!busy_ && !groupDrag_ && IsWindowVisible(window_)) {
-                rebuildCollections();
-                rebuildList();
-            } else {
-                contentDirty_ = true;
-            }
+            if (!busy_ && !groupDrag_ && IsWindowVisible(window_)) refreshLibrary();
+            else contentDirty_ = true;
         } else {
             status(L"剪贴记录保存失败，可能已达到本机容量上限。", true);
         }
@@ -1940,6 +1991,7 @@ void App::edit(bool create, bool markdown) {
     const bool accepted = editClip(window_, item, body, editable, create, persist);
     busy_ = false;
     if (!accepted) return;
+    if (create && !item.pinned && favoritesOnly_) rememberFavorites();
     if (!folder_.empty() && item.pinned) folder_ = item.group;
     rebuildCollections();
     if (typeFilter_ && item.kind != originalKind) typeFilter_ = 0;
@@ -2136,7 +2188,9 @@ void App::actions(HWND anchor, bool forSelection, bool tray, bool onlyFilters) {
     std::vector<std::wstring> menuFolders, menuSources;
     UINT sourceMenuId = folderMenuId;
     if (tray) {
-        add(menu, showId, L"打开 CopiPop");
+        add(menu, showHistoryId, (L"打开历史\t" + hotkeyName(openKeys_[0])).c_str());
+        add(menu, showFavoritesId, (L"打开收藏\t" + hotkeyName(openKeys_[1])).c_str());
+        add(menu, settingsId, L"设置…");
         add(menu, helpId, L"快捷键");
     } else if (forSelection) {
         const auto ids = selectedIds();
@@ -2191,6 +2245,7 @@ void App::actions(HWND anchor, bool forSelection, bool tray, bool onlyFilters) {
             add(menu, searchMenuId, L"查找\tCtrl+F");
             add(menu, newId, L"新建短语\tCtrl+N");
             add(menu, newMarkdownId, L"新建 Markdown\tCtrl+M");
+            add(menu, settingsId, L"设置…");
             AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         }
         const auto options = [menu, &add](UINT base, const wchar_t* caption,
@@ -2335,11 +2390,7 @@ void App::doCommand(int command) {
     switch (command) {
     case historyId:
     case favoritesId:
-        if (command == favoritesId) syncNotes(false);
-        favoritesOnly_ = command == favoritesId;
-        rootOnly_ = false;
-        folder_.clear();
-        rebuildList();
+        selectPage(command == favoritesId ? Page::Favorites : Page::History);
         focusList();
         break;
     case expandId: setExpanded(!expanded_); break;
@@ -2515,9 +2566,19 @@ void App::doCommand(int command) {
         }
         break;
     }
+    case settingsId: {
+        busy_ = true;
+        const bool saved = editOpenKeys(window_, openKeys_, [this](const OpenHotkeys& keys) {
+            return applyOpenKeys(keys);
+        });
+        busy_ = false;
+        if (saved) status(L"全局快捷键已更新。");
+        break;
+    }
     case helpId:
         busy_ = true;
-        MessageBoxW(window_, L"Ctrl+Alt+V  打开 CopiPop\n"
+        MessageBoxW(window_, (hotkeyName(openKeys_[0]) + L"  打开历史\n" +
+            hotkeyName(openKeys_[1]) + L"  打开上次查看的收藏，再按一次收起\n"
             L"Enter  粘贴选中条目    Ctrl+Enter  纯文本粘贴\n"
             L"Ctrl+C  复制单条    Ctrl+A  全选当前列表\n"
             L"Ctrl+F  查找剪贴或输入短语缩写，按 Enter 粘贴\n"
@@ -2530,11 +2591,12 @@ void App::doCommand(int command) {
             L"Ctrl+Alt+Shift+F1–F9  复制系统剪贴板到槽位\n"
             L"从预览标题向其他应用拖动可拖放剪贴\n"
             L"Esc  结束查找，或将窗口收回托盘\n"
-            L"托盘菜单可完全退出 CopiPop。",
+            L"托盘菜单可完全退出 CopiPop。").c_str(),
             (std::wstring(L"CopiPop ") + versionLabel).c_str(), MB_OK | MB_ICONINFORMATION);
         busy_ = false;
         break;
-    case showId: show(true); break;
+    case showHistoryId: show(Page::History); break;
+    case showFavoritesId: show(Page::Favorites); break;
     case newestId:
     case oldestId:
     case titleSortId:
@@ -2549,28 +2611,101 @@ void App::doCommand(int command) {
     }
 }
 
-void App::show(bool reset) {
+void App::rememberFavorites() {
+    auto& view = lastFavorites_.emplace();
+    view.group = folder_;
+    view.rootOnly = rootOnly_;
+    view.selected = current();
+    const auto top = static_cast<size_t>(SendMessageW(list_, LB_GETTOPINDEX, 0, 0));
+    if (top < visible_.size()) {
+        view.top = visible_[top].id;
+        view.offset = MulDiv(historyViewport_.rowOffset, 96, dpi_);
+    }
+    if (view.selected && !multiple_ && !image_) {
+        const auto body = rendered_ ? markdown_ : body_;
+        view.preview = static_cast<int>(SendMessageW(body, EM_GETFIRSTVISIBLELINE, 0, 0));
+    }
+}
+
+void App::restoreFavoriteScroll() {
+    const auto& view = *lastFavorites_;
+    if (!view.selected || current() != view.selected) return;
+    // Anchor to clip IDs so that incoming clipboard items cannot shift the viewport.
+    const auto top = std::find_if(visible_.begin(), visible_.end(),
+        [&](const HistoryRow& row) { return row.id == view.top; });
+    if (top != visible_.end()) {
+        RECT bounds{};
+        GetClientRect(list_, &bounds);
+        const int row = u(historyRowHeight);
+        const int limit = std::max<int>(0, static_cast<int>(visible_.size()) * row - bounds.bottom);
+        const int pos = (std::min)(limit, static_cast<int>(top - visible_.begin()) * row +
+            u((std::min)(view.offset, historyRowHeight - 1)));
+        historyViewport_.rowOffset = pos % row;
+        SendMessageW(list_, LB_SETTOPINDEX, pos / row, 0);
+        InvalidateRect(list_, nullptr, FALSE);
+    }
+    if (!multiple_ && !image_) {
+        const auto body = rendered_ ? markdown_ : body_;
+        const auto first = SendMessageW(body, EM_GETFIRSTVISIBLELINE, 0, 0);
+        if (first != view.preview) SendMessageW(body, EM_LINESCROLL, 0, view.preview - first);
+    }
+}
+
+void App::refreshLibrary() {
+    contentDirty_ = false;
+    if (favoritesOnly_) rememberFavorites();
+    rebuildCollections();
+    rebuildList();
+    if (favoritesOnly_) restoreFavoriteScroll();
+}
+
+void App::selectPage(Page page, bool newest) {
+    const bool favorites = page == Page::Favorites;
+    if (favorites) syncNotes(false);
+    if (favorites == favoritesOnly_ && !newest) {
+        if (contentDirty_) refreshLibrary();
+        return;
+    }
+    if (favoritesOnly_) rememberFavorites();
+    setExpanded(false);
+    closeSearch();
+    resetFilters();
+    favoritesOnly_ = favorites;
+    if (std::exchange(contentDirty_, false)) rebuildCollections();
+    if (favorites) {
+        if (!lastFavorites_) lastFavorites_ = store_.favoriteView();
+        const auto& group = lastFavorites_->group;
+        // A folder can be renamed or removed while the history tab is active.
+        if (std::binary_search(folders_.begin(), folders_.end(), group)) folder_ = group;
+        rootOnly_ = lastFavorites_->rootOnly;
+        SendMessageW(list_, LB_SETSEL, FALSE, -1);
+        rebuildList(lastFavorites_->selected);
+        restoreFavoriteScroll();
+    } else if (newest) {
+        SendMessageW(list_, LB_SETSEL, FALSE, -1);
+        rebuildList(store_.items().empty() ? 0 : store_.items().front().id);
+    } else rebuildList();
+}
+
+void App::show(Page page) {
     if (auto target = outsideWindow(window_)) previous_ = target;
     if (auto popup = GetLastActivePopup(window_); busy_ && popup != window_) {
         SetForegroundWindow(popup);
         return;
     }
-    bool refresh = std::exchange(contentDirty_, false);
-    if (refresh) rebuildCollections();
-    if (!IsWindowVisible(window_) || reset) {
-        if (expanded_) setExpanded(false);
-        closeSearch();
-    }
-    if (reset) {
-        favoritesOnly_ = false;
-        resetFilters();
-        SendMessageW(list_, LB_SETSEL, FALSE, -1);
-        rebuildList(store_.items().empty() ? 0 : store_.items().front().id);
-    } else if (refresh) rebuildList();
+    const bool reopening = !IsWindowVisible(window_) || IsIconic(window_);
+    if (page == Page::Resume) page = favoritesOnly_ ? Page::Favorites : Page::History;
+    selectPage(page, page == Page::History && (reopening || favoritesOnly_));
     ShowWindow(window_, IsIconic(window_) ? SW_RESTORE : SW_SHOW);
     SetForegroundWindow(window_);
-    if (GetWindowTextLengthW(search_) && !expanded_) openSearch();
+    if (expanded_) SetFocus(expand_);
+    else if (GetWindowTextLengthW(search_)) openSearch();
     else focusList();
+}
+
+void App::hideAndReturnFocus() {
+    ShowWindow(window_, SW_HIDE);
+    if (previous_ && IsWindow(previous_)) activatePasteTarget(previous_);
 }
 
 bool App::handleInput(const MSG& message) {
@@ -2596,8 +2731,7 @@ bool App::handleInput(const MSG& message) {
             focusList();
             return true;
         }
-        ShowWindow(window_, SW_HIDE);
-        if (previous_ && IsWindow(previous_)) activatePasteTarget(previous_);
+        hideAndReturnFocus();
         return true;
     }
     if (focus == search_ && (key == VK_DOWN || key == VK_UP) && !visible_.empty()) {
@@ -2810,10 +2944,7 @@ LRESULT App::process(UINT message, WPARAM wParam, LPARAM lParam) {
             return 0;
         }
         if (wParam == notesTimer) {
-            if (!busy_ && !groupDrag_ && IsWindowVisible(window_) && std::exchange(contentDirty_, false)) {
-                rebuildCollections();
-                rebuildList();
-            }
+            if (!busy_ && !groupDrag_ && IsWindowVisible(window_) && contentDirty_) refreshLibrary();
             syncNotes(false);
         }
         else if (wParam == captureTimer) capture();
@@ -2835,8 +2966,14 @@ LRESULT App::process(UINT message, WPARAM wParam, LPARAM lParam) {
     case WM_HOTKEY: {
         if (busy_) return 0;
         const int id = static_cast<int>(wParam);
-        if (id == paletteHotkey) {
-            show(!IsWindowVisible(window_) || IsIconic(window_));
+        if (id == openKeys_[1].id()) {
+            if (favoritesOnly_ && IsWindowVisible(window_) && !IsIconic(window_) && GetForegroundWindow() == window_)
+                hideAndReturnFocus();
+            else show(Page::Favorites);
+            return 0;
+        }
+        if (id == openKeys_[0].id()) {
+            show(Page::History);
             return 0;
         }
         if (auto target = outsideWindow(window_)) previous_ = target;
@@ -2846,10 +2983,11 @@ LRESULT App::process(UINT message, WPARAM wParam, LPARAM lParam) {
         return 0;
     }
     case revealMessage:
-        show(false);
+        show();
         return 0;
     case trayMessage:
-        if (lParam == WM_LBUTTONUP || lParam == WM_LBUTTONDBLCLK) show(true);
+        if (busy_) return 0;
+        if (lParam == WM_LBUTTONUP || lParam == WM_LBUTTONDBLCLK) show();
         else if (lParam == WM_RBUTTONUP || lParam == WM_CONTEXTMENU) {
             if (auto target = outsideWindow(window_)) previous_ = target;
             actions(nullptr, false, true);
@@ -2936,6 +3074,8 @@ LRESULT App::process(UINT message, WPARAM wParam, LPARAM lParam) {
         return 0;
     case WM_DESTROY:
         closing_ = true;
+        if (favoritesOnly_) rememberFavorites();
+        if (lastFavorites_) store_.saveFavoriteView(*lastFavorites_);
         KillTimer(window_, notesTimer);
         if (notesWatch_ != INVALID_HANDLE_VALUE) FindCloseChangeNotification(notesWatch_);
         thumbnails_.stop();
@@ -2943,7 +3083,9 @@ LRESULT App::process(UINT message, WPARAM wParam, LPARAM lParam) {
         KillTimer(window_, updateApplyTimer);
         if (tray_.hWnd) notifyTray(false);
         if (listen_) RemoveClipboardFormatListener(window_);
-        for (const auto key : {paletteHotkey, queueHotkey}) UnregisterHotKey(window_, key);
+        for (size_t i = 0; i < openKeys_.size(); ++i)
+            if (registeredKeys_[i]) UnregisterHotKey(window_, openKeys_[i].id());
+        UnregisterHotKey(window_, queueHotkey);
         for (int slot = 1; slot <= 9; ++slot) {
             UnregisterHotKey(window_, pasteSlotHotkey + slot);
             UnregisterHotKey(window_, saveSlotHotkey + slot);
@@ -3010,7 +3152,7 @@ int WINAPI wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE, _In_ PWSTR, _In
         return 1;
     }
     app.startMonitoring();
-    app.show(false);
+    app.show();
     MSG message{};
     int result;
     while ((result = GetMessageW(&message, nullptr, 0, 0)) > 0) {

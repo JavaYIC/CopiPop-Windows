@@ -16,6 +16,10 @@ cl %FLAGS% /Fe:build\sea-rows.exe tests\sea_rows.cpp /link /GUARD:CF user32.lib
 if errorlevel 1 goto failed
 build\sea-rows.exe
 if errorlevel 1 goto failed
+cl %FLAGS% /Fe:build\shortcut-labels.exe tests\shortcut_labels.cpp /link /GUARD:CF
+if errorlevel 1 goto failed
+build\shortcut-labels.exe
+if errorlevel 1 goto failed
 cl %FLAGS% /Fe:build\native-clipboard.exe tests\native_clipboard.cpp build\clipboard.obj /link /LTCG /GUARD:CF %LIBS%
 if errorlevel 1 goto failed
 cl %FLAGS% /c tests\installer_fixture.cpp

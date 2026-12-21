@@ -1,6 +1,7 @@
 #pragma once
 
 #include "model.h"
+#include "open_hotkeys.h"
 
 #include <filesystem>
 #include <map>
@@ -13,6 +14,14 @@ namespace clipnest {
 class NoteChanges;
 enum class PayloadRead { Loaded, Unavailable, Busy };
 
+struct FavoriteView {
+    std::wstring group;
+    bool rootOnly = false;
+    uint64_t selected = 0, top = 0;
+    int offset = 0;  // Logical pixels into the top row at 96 DPI.
+    int preview = 0; // First visible line of the text or Markdown preview.
+};
+
 class Store {
 public:
     explicit Store(std::filesystem::path folder);
@@ -23,6 +32,10 @@ public:
 
     bool open();
     bool openReadOnly();
+    FavoriteView favoriteView() const;
+    bool saveFavoriteView(const FavoriteView& view);
+    OpenHotkeys openHotkeys() const;
+    bool saveOpenHotkeys(const OpenHotkeys& keys);
     const std::filesystem::path& favoritesFolder() const noexcept { return favorites_; }
     std::filesystem::path favoriteFile(uint64_t id) const;
     bool changeFavoritesFolder(const std::filesystem::path& path);

@@ -9,7 +9,7 @@
 #include <vector>
 
 // Use native Win32 controls. Substitute only OS input, menus and confirmation
-// decisions. No listener, tray icon, registered hotkeys or installer are started.
+// decisions. Hotkey settings tests register keys only on the private desktop.
 namespace qa {
 static UINT choice = 0;
 static int confirmation = IDNO;
@@ -28,6 +28,9 @@ static bool noKeys(HWND, DWORD) { return false; }
 }
 
 #define GetClipboardSequenceNumber() qa::sequence
+// The isolated test desktop never owns the physical foreground. Use the
+// active top-level window of its own UI thread for foreground decisions.
+#define GetForegroundWindow GetActiveWindow
 #define GetAsyncKeyState qa::keyState
 #define GetKeyState qa::keyState
 #define MessageBoxW qa::confirm
@@ -42,6 +45,7 @@ static bool noKeys(HWND, DWORD) { return false; }
 #undef GetKeyState
 #undef GetAsyncKeyState
 #undef GetClipboardSequenceNumber
+#undef GetForegroundWindow
 
 namespace qa {
 static void pump() {
@@ -216,6 +220,7 @@ static clipnest::Payload picture(const fs::path& snapshots) {
 namespace clipnest {
 namespace {
 struct AppTests {
+    static constexpr int paletteHotkey = defaultOpenKeys[0].id(), favoritesHotkey = defaultOpenKeys[1].id();
     App& app;
     const std::filesystem::path& shots;
     HWND window;
@@ -468,6 +473,209 @@ struct AppTests {
         app.status(L"");
     }
 
+    void favoriteHotkeyChecks() {
+        const auto hotkey = [&](int id) { SendMessageW(window, WM_HOTKEY, id, 0); };
+        const auto tree = app.tree_.window;
+        hotkey(favoritesHotkey);
+        CHECK(app.favoritesOnly_ && IsWindowVisible(tree) && app.visible_.size() == 7);
+
+        // A new clipboard item while hidden must not move the favorites viewport.
+        view(nullptr, 884, 505);
+        app.selectRow(2);
+        const auto selectedId = app.current();
+        SendMessageW(app.list_, LB_SETTOPINDEX, 1, 0);
+        CHECK(SendMessageW(app.list_, LB_GETTOPINDEX, 0, 0) == 1);
+        const auto sequenceBeforeToggle = qa::sequence;
+        CHECK(GetActiveWindow() == window);
+        hotkey(favoritesHotkey);
+        CHECK(!IsWindowVisible(window) && app.favoritesOnly_);
+        CHECK(qa::sequence == sequenceBeforeToggle);
+        qa::seedClipboard(L"new history while favorites hidden");
+        app.capture();
+        CHECK(!IsWindowVisible(window) && app.contentDirty_);
+        hotkey(favoritesHotkey);
+        CHECK(IsWindowVisible(window) && app.favoritesOnly_ && app.current() == selectedId);
+        CHECK(SendMessageW(app.list_, LB_GETTOPINDEX, 0, 0) == 1);
+        hotkey(paletteHotkey);
+        CHECK(!app.favoritesOnly_ && app.visible_.size() == 11);
+        hotkey(paletteHotkey);
+        CHECK(IsWindowVisible(window) && !app.favoritesOnly_);
+        const auto captured = app.visible_.front().id;
+        CHECK(app.find(captured)->text == L"new history while favorites hidden");
+        hotkey(favoritesHotkey);
+        CHECK(app.current() == selectedId && SendMessageW(app.list_, LB_GETTOPINDEX, 0, 0) == 1);
+        view(nullptr);
+
+        auto node = TreeView_GetRoot(tree);
+        while (node && app.tree_.row(node)->key != L"旅行\\镰仓") node = TreeView_GetNextVisible(tree, node);
+        CHECK(node && TreeView_SelectItem(tree, node) && app.visible_.size() == 2);
+        app.selectRow(1);
+        const auto checkNote = [&] {
+            CHECK(IsWindowVisible(window) && app.favoritesOnly_ && app.folder_ == L"旅行\\镰仓");
+            const auto row = app.tree_.row(TreeView_GetSelection(tree));
+            CHECK(row && row->key == app.folder_ && app.visible_.size() == 2);
+            CHECK(app.current() == 2 && IsWindowVisible(app.markdown_));
+        };
+        checkNote();
+        hotkey(favoritesHotkey);
+        CHECK(!IsWindowVisible(window));
+        hotkey(favoritesHotkey);
+        checkNote();
+        CHECK(key(VK_ESCAPE) && !IsWindowVisible(window));
+        SendMessageW(window, trayMessage, 1, WM_LBUTTONUP);
+        checkNote();
+        ShowWindow(window, SW_MINIMIZE);
+        hotkey(favoritesHotkey);
+        CHECK(!IsIconic(window));
+        checkNote();
+        const auto other = CreateWindowW(L"STATIC", L"", WS_POPUP | WS_VISIBLE, 0, 0, 80, 80,
+                                         nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+        CHECK(other);
+        SetActiveWindow(other);
+        CHECK(GetActiveWindow() == other);
+        hotkey(favoritesHotkey);
+        CHECK(GetActiveWindow() == window);
+        checkNote();
+        DestroyWindow(other);
+        qa::choice = showHistoryId;
+        SendMessageW(window, trayMessage, 1, WM_RBUTTONUP);
+        CHECK(!app.favoritesOnly_);
+        SendMessageW(window, WM_CLOSE, 0, 0);
+        qa::choice = showFavoritesId;
+        SendMessageW(window, trayMessage, 1, WM_RBUTTONUP);
+        qa::choice = 0;
+        checkNote();
+        hotkey(paletteHotkey);
+        CHECK(!app.favoritesOnly_ && app.folder_.empty());
+        app.selectRow(0);
+        SendMessageW(window, WM_CLOSE, 0, 0);
+        hotkey(favoritesHotkey);
+        checkNote();
+        command(historyId);
+        app.selectRow(0);
+        command(typeFilterId + 3);
+        app.openSearch();
+        SetWindowTextW(app.search_, L"不存在的历史记录");
+        CHECK(app.visible_.empty());
+        command(favoritesId);
+        CHECK(!app.searching_ && !app.typeFilter_ && !GetWindowTextLengthW(app.search_));
+        checkNote();
+        command(historyId);
+        CHECK(app.store_.erase(captured));
+        app.rebuildCollections();
+        app.rebuildList(1);
+    }
+
+    void hotkeySettingsChecks() {
+        constexpr UINT mods = MOD_CONTROL | MOD_SHIFT;
+        const auto set = [](HWND form, int id, UINT value) {
+            const auto combo = GetDlgItem(form, id);
+            const auto count = SendMessageW(combo, CB_GETCOUNT, 0, 0);
+            int i = 0;
+            while (i < count && SendMessageW(combo, CB_GETITEMDATA, i, 0) != value) ++i;
+            CHECK(i < count && SendMessageW(combo, CB_SETCURSEL, i, 0) == i);
+            SendMessageW(form, WM_COMMAND, MAKEWPARAM(id, CBN_SELCHANGE), reinterpret_cast<LPARAM>(combo));
+        };
+        const auto click = [](HWND form, int id) { SendDlgItemMessageW(form, id, BM_CLICK, 0, 0); };
+        qa::choice = settingsId;
+        qa::exerciseDialog(window, [&] { command(moreId); }, [&](HWND form) {
+            qa::checkBounds(form);
+            CHECK(controlText(GetDlgItem(form, 313)) == L"Ctrl+Alt");
+            CHECK(controlText(GetDlgItem(form, 315)) == L"V" && controlText(GetDlgItem(form, 319)) == L"F");
+            set(form, 315, 'F');
+            click(form, IDOK);
+            CHECK(IsWindow(form) && controlText(GetDlgItem(form, 320)).find(L"不同") != std::wstring::npos);
+            set(form, 315, 'B');
+            click(form, IDOK);
+            CHECK(IsWindow(form) && controlText(GetDlgItem(form, 320)).find(L"顺序粘贴") != std::wstring::npos);
+            set(form, 313, mods);
+            set(form, 315, VK_F17);
+            set(form, 317, mods);
+            set(form, 319, VK_F18);
+            click(form, IDOK);
+        });
+        const OpenHotkey first{mods, VK_F17}, second{mods, VK_F18};
+        CHECK(app.openKeys_[0].id() == first.id() && app.openKeys_[1].id() == second.id());
+        CHECK(app.registeredKeys_[0] && app.registeredKeys_[1]);
+        CHECK(std::wstring(app.tray_.szTip).find(L"Ctrl+Shift+F18") != std::wstring::npos);
+        SendMessageW(window, WM_HOTKEY, second.id(), 0);
+        CHECK(app.favoritesOnly_ && IsWindowVisible(window));
+        SendMessageW(window, WM_HOTKEY, second.id(), 0);
+        CHECK(!IsWindowVisible(window));
+        SendMessageW(window, WM_HOTKEY, second.id(), 0);
+        CHECK(IsWindowVisible(window) && app.favoritesOnly_);
+        SendMessageW(window, WM_HOTKEY, paletteHotkey, 0);
+        CHECK(app.favoritesOnly_);
+        SendMessageW(window, WM_HOTKEY, first.id(), 0);
+        CHECK(!app.favoritesOnly_);
+
+        // Simulate another application's binding. A failure on the second
+        // chord must also release the first one without losing the old pair.
+        CHECK(RegisterHotKey(nullptr, 90, mods, VK_F20));
+        CHECK(!app.applyOpenKeys({{{mods, VK_F19}, {mods, VK_F20}}}).empty());
+        CHECK(RegisterHotKey(nullptr, 91, mods, VK_F19));
+        CHECK(!RegisterHotKey(nullptr, 92, mods, VK_F17) && !RegisterHotKey(nullptr, 93, mods, VK_F18));
+        CHECK(UnregisterHotKey(nullptr, 90) && UnregisterHotKey(nullptr, 91));
+        CHECK(app.openKeys_[0].id() == first.id() && app.store_.openHotkeys()[1].id() == second.id());
+        CHECK(app.applyOpenKeys({second, first}).empty());
+        SendMessageW(window, WM_HOTKEY, first.id(), 0);
+        CHECK(app.favoritesOnly_);
+        SendMessageW(window, WM_CLOSE, 0, 0);
+        qa::exerciseDialog(window, [&] { SendMessageW(window, trayMessage, 1, WM_RBUTTONUP); }, [&](HWND form) {
+            CHECK(controlText(GetDlgItem(form, 315)) == L"F18");
+            click(form, 321);
+            CHECK(controlText(GetDlgItem(form, 315)) == L"V" && controlText(GetDlgItem(form, 319)) == L"F");
+            click(form, IDCANCEL);
+        });
+        qa::choice = 0;
+        CHECK(!IsWindowVisible(window));
+        CHECK(app.openKeys_[0].id() == second.id() && app.store_.openHotkeys()[1].id() == first.id());
+        const OpenHotkey third{MOD_ALT, VK_F19};
+        CHECK(app.applyOpenKeys({second, third}).empty());
+        CHECK(RegisterHotKey(nullptr, 94, mods, VK_F17));
+        CHECK(UnregisterHotKey(nullptr, 94));
+        CHECK(app.applyOpenKeys({second, first}).empty());
+    }
+
+    void favoriteRestart(bool reopened) {
+        if (reopened) {
+            CHECK(hotkeyName(app.openKeys_[0]) == L"Ctrl+Shift+F18");
+            CHECK(hotkeyName(app.openKeys_[1]) == L"Ctrl+Shift+F17");
+        }
+        if (!reopened) {
+            Clip note;
+            note.pinned = true;
+            note.group = L"快捷键";
+            note.kind = Kind::Markdown;
+            note.title = L"编辑器快捷键";
+            note.text = L"| 快捷键 | 操作 |\n|---|---|\n";
+            for (int i = 1; i <= 60; ++i)
+                note.text += L"| Ctrl+F | 查找 " + std::to_wstring(i) + L" |\n";
+            CHECK(app.store_.add(note, makeTextPayload(note.text)));
+        }
+        CHECK(app.syncNotes(true));
+        SendMessageW(window, WM_HOTKEY, app.openKeys_[1].id(), 0);
+        if (!reopened) {
+            app.folder_ = L"快捷键";
+            app.rootOnly_ = false;
+            app.rebuildList();
+            SendMessageW(app.markdown_, EM_LINESCROLL, 0, 10);
+        }
+        CHECK(app.favoritesOnly_ && app.folder_ == L"快捷键" && app.current());
+        CHECK(app.find(app.current())->title == L"编辑器快捷键" && app.rendered_);
+        if (reopened) qa::snapshot(window, shots, L"favorite-reopened");
+        const auto first = SendMessageW(app.markdown_, EM_GETFIRSTVISIBLELINE, 0, 0);
+        CHECK(first > 0);
+        SendMessageW(window, WM_HOTKEY, app.openKeys_[1].id(), 0);
+        CHECK(!IsWindowVisible(window));
+        SendMessageW(window, WM_HOTKEY, app.openKeys_[1].id(), 0);
+        CHECK(IsWindowVisible(window) && first == SendMessageW(app.markdown_, EM_GETFIRSTVISIBLELINE, 0, 0));
+        SendMessageW(window, WM_HOTKEY, app.openKeys_[0].id(), 0);
+        SendMessageW(window, WM_HOTKEY, app.openKeys_[1].id(), 0);
+        CHECK(first == SendMessageW(app.markdown_, EM_GETFIRSTVISIBLELINE, 0, 0));
+        SendMessageW(window, WM_CLOSE, 0, 0);
+    }
+
     void groupChecks() {
         command(favoritesId);
         const auto tree = app.tree_.window;
@@ -477,6 +685,9 @@ struct AppTests {
         CHECK(TreeView_SelectItem(tree, unassigned));
         CHECK(app.rootOnly_ && app.visible_.size() == 1 && app.current() == 7);
         command(toggleGroupsId);
+        command(historyId);
+        SendMessageW(window, WM_HOTKEY, favoritesHotkey, 0);
+        CHECK(app.rootOnly_ && app.folded_ && app.current() == 7);
         CHECK(!app.activeFilters_.empty() && !IsWindowVisible(tree));
         command(filterSummaryId);
         CHECK(!app.rootOnly_ && app.visible_.size() == 7);
@@ -634,6 +845,13 @@ struct AppTests {
             CHECK(text.find(word) != std::wstring::npos);
         CHECK(text.find(L"**") == std::wstring::npos);
         if (!shots.empty()) qa::snapshot(window, shots, L"table");
+        // The display-only keycap padding must not become part of a chord.
+        const std::wstring keys = L"| 模式或按键 | 操作说明 |\n|---|---|\n"
+            L"| DPI+ / DPI− | 调节 |\n| `Alt + F1` / Ctrl+/ | 查找 |\n";
+        CHECK(renderMarkdown(preview, keys));
+        auto labels = controlText(preview);
+        CHECK(labels.find(L"DPI+ / DPI−") != labels.npos && labels.find(L"Alt + F1 / Ctrl+/") != labels.npos);
+        if (!shots.empty()) qa::snapshot(window, shots, L"shortcut-caps");
         std::wstring longText(65535, L'甲');
         longText += L"🌿文字";
         CHECK(renderMarkdown(preview, longText, L""));
@@ -784,9 +1002,11 @@ struct AppTests {
         view(nullptr, 665, 434, 192);
         view(nullptr);
         interactionChecks();
+        favoriteHotkeyChecks();
         groupChecks();
         editorChecks();
         lifecycleChecks();
+        hotkeySettingsChecks();
     }
 };
 }
@@ -794,11 +1014,18 @@ struct AppTests {
 
 namespace qa {
 void uiTests(const fs::path& root, const fs::path& snapshots) {
-    clipnest::App app(root / L"ui");
-    CHECK(app.open());
-    HWND window = app.create(GetModuleHandleW(nullptr));
-    CHECK(window != nullptr);
-    clipnest::AppTests{app, snapshots, window}.run();
-    DestroyWindow(window);
+    const auto instance = GetModuleHandleW(nullptr);
+    for (const bool reopened : {false, true}) {
+        clipnest::App app(root / L"ui");
+        CHECK(app.open());
+        HWND window = app.create(instance);
+        CHECK(window != nullptr);
+        clipnest::AppTests checksForWindow{app, snapshots, window};
+        if (!reopened) checksForWindow.run();
+        checksForWindow.favoriteRestart(reopened);
+        DestroyWindow(window);
+        CHECK(UnregisterClassW(clipnest::windowClass, instance));
+        pump();
+    }
 }
 }
