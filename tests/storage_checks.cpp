@@ -100,6 +100,37 @@ static void favoriteView(const fs::path& root) {
     CHECK(reopened.items().empty() && !fs::exists(reopened.favoritesFolder()));
 }
 
+static void favoritePins(const fs::path& root) {
+    {
+        Store db(root);
+        CHECK(db.open() && db.favoritePins().empty());
+        auto a = note(L"快捷键", L"original"), b = note(L"历史", L"ordinary", false);
+        CHECK(db.add(a, makeTextPayload(a.text)) && db.add(b, makeTextPayload(b.text)));
+        CHECK(!db.setFavoritePin(2, true) && !db.setFavoritePin(99, true));
+        const auto path = db.favoriteFile(1);
+        const auto stamp = fs::last_write_time(path);
+        CHECK(db.setFavoritePin(1, true) && db.setFavoritePin(1, true));
+        CHECK(db.favoritePins() == std::set<uint64_t>{1});
+        CHECK(db.setFavoritePin(1, false) && db.favoritePins().empty() && lookup(db, 1).pinned);
+        CHECK(db.setFavoritePin(1, true));
+        CHECK(db.favoriteFile(1) == path && readFile(path) == "original" && fs::last_write_time(path) == stamp);
+        a = lookup(db, 1);
+        a.text = L"edited";
+        CHECK(db.replace(a, makeTextPayload(a.text)));
+        a.title = L"重命名";
+        CHECK(db.update(a) && db.favoritePins().count(1) && readFile(db.favoriteFile(1)) == "edited");
+    }
+    Store db(root);
+    CHECK(db.open() && db.favoritePins() == std::set<uint64_t>{1});
+    auto clip = lookup(db, 1);
+    clip.pinned = false;
+    CHECK(db.update(clip) && db.favoritePins().empty() && !db.setFavoritePin(1, true));
+    CHECK(lookup(db, 1).text == L"edited");
+    clip.pinned = true;
+    CHECK(db.update(clip) && db.favoritePins().empty());
+    CHECK(db.setFavoritePin(1, true) && db.erase(1) && db.favoritePins().empty());
+}
+
 static void retention(const fs::path& root) {
     Store store(root);
     CHECK(store.open());
@@ -246,6 +277,7 @@ static void externalEdits(const fs::path& root) {
     CHECK(db.syncFavorites(changed, true) && changed && lookup(db, 1).text == L"ONE");
     CHECK(db.syncFavorites(changed) && !changed);
     CHECK(db.saveShortcut(4, 1));
+    CHECK(db.setFavoritePin(1, true) && db.setFavoritePin(2, true));
     fs::rename(first, folder / L"swap.tmp");
     fs::rename(second, first);
     fs::rename(folder / L"swap.tmp", second);
@@ -254,6 +286,7 @@ static void externalEdits(const fs::path& root) {
     writeFile(second, "after moving");
     CHECK(db.syncFavorites(changed) && changed);
     CHECK(db.favoriteFile(1) == second && db.favoriteFile(2) == first && db.shortcut(4) == 1);
+    CHECK(db.favoritePins().size() == 2);
     CHECK(lookup(db, 1).title == L"second" && lookup(db, 1).text == L"after moving");
     CHECK(lookup(db, 2).title == L"first" && lookup(db, 2).text == L"two");
     CHECK(db.syncFavorites(changed, true) && !changed);
@@ -264,6 +297,7 @@ static void externalEdits(const fs::path& root) {
     Sleep(1600);
     CHECK(db.syncFavorites(changed) && changed && !db.pendingRemovals());
     CHECK(!lookup(db, 2).pinned && lookup(db, 1).title == L"first" && db.favoriteFile(1) == first);
+    CHECK(db.favoritePins() == std::set<uint64_t>{1});
     CHECK(db.items().size() == 2 && db.shortcut(4) == 1);
     fs::rename(folder, root / L"offline");
     CHECK(!db.syncFavorites(changed) && !fs::exists(folder) && lookup(db, 1).pinned);
@@ -335,6 +369,7 @@ static void groupRelocation(const fs::path& root) {
 void storageTests(const fs::path& root) {
     newestSource(root / L"sources");
     favoriteView(root / L"favorite-view");
+    favoritePins(root / L"favorite-pins");
     openingKeys(root / L"opening-keys");
     rollback(root / L"rollback");
     retention(root / L"history");

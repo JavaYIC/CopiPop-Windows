@@ -347,6 +347,8 @@ bool Store::open() {
             "CREATE TABLE IF NOT EXISTS shortcuts(slot INTEGER PRIMARY KEY CHECK(slot BETWEEN 1 AND 9),"
             "clip_id INTEGER NOT NULL REFERENCES clips(id) ON DELETE CASCADE);"
             "CREATE TABLE IF NOT EXISTS favorite_notes(clip_id INTEGER PRIMARY KEY REFERENCES clips(id) ON DELETE CASCADE);"
+            "CREATE TABLE IF NOT EXISTS favorite_pins(clip_id INTEGER PRIMARY KEY REFERENCES favorite_notes(clip_id) "
+            "ON DELETE CASCADE);"
             "CREATE TABLE IF NOT EXISTS favorite_names(clip_id INTEGER PRIMARY KEY REFERENCES favorite_notes(clip_id) "
             "ON DELETE CASCADE, filename TEXT NOT NULL COLLATE NOCASE UNIQUE);"
             "CREATE TABLE IF NOT EXISTS favorite_file_ids(clip_id INTEGER PRIMARY KEY REFERENCES favorite_notes(clip_id) "
@@ -428,6 +430,25 @@ bool Store::saveFavoriteView(const FavoriteView& view) {
     return row && row.bind(1, view.group) && row.bind(2, view.rootOnly) &&
            row.bind(3, static_cast<int64_t>(view.selected)) && row.bind(4, static_cast<int64_t>(view.top)) &&
            row.bind(5, view.offset) && row.bind(6, view.preview) && row.step() == SQLITE_DONE;
+}
+
+std::set<uint64_t> Store::favoritePins() const {
+    if (!db_) return {};
+    Statement rows(db_, "SELECT clip_id FROM favorite_pins");
+    if (!rows) return {};
+    std::set<uint64_t> pins;
+    int result;
+    while ((result = rows.step()) == SQLITE_ROW) pins.insert(static_cast<uint64_t>(rows.number(0)));
+    if (result != SQLITE_DONE) return {};
+    return pins;
+}
+
+bool Store::setFavoritePin(uint64_t id, bool enabled) {
+    const auto* clip = find(id);
+    if (!db_ || !clip || !clip->pinned) return false;
+    Statement row(db_, enabled ? "INSERT OR IGNORE INTO favorite_pins(clip_id) VALUES(?)"
+                               : "DELETE FROM favorite_pins WHERE clip_id=?");
+    return row && row.bind(1, static_cast<int64_t>(id)) && row.step() == SQLITE_DONE;
 }
 
 bool Store::refresh() {

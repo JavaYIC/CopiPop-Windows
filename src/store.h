@@ -5,6 +5,7 @@
 
 #include <filesystem>
 #include <map>
+#include <set>
 #include <unordered_map>
 
 struct sqlite3;
@@ -34,6 +35,9 @@ public:
     bool openReadOnly();
     FavoriteView favoriteView() const;
     bool saveFavoriteView(const FavoriteView& view);
+    // Ordering within Favorites is independent of Clip::pinned (membership).
+    std::set<uint64_t> favoritePins() const;
+    bool setFavoritePin(uint64_t id, bool enabled);
     OpenHotkeys openHotkeys() const;
     bool saveOpenHotkeys(const OpenHotkeys& keys);
     const std::filesystem::path& favoritesFolder() const noexcept { return favorites_; }
