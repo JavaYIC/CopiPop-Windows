@@ -18,7 +18,7 @@
 #include "favorites.h"
 #include "group_tree.h"
 #include "markdown.h"
-#include "sea_rows.h"
+#include "sea_badges.h"
 #include "store.h"
 #include "search.h"
 #include "thumbnails.h"
@@ -56,8 +56,8 @@ constexpr UINT_PTR pasteTimer = 2;
 constexpr UINT_PTR updateCheckTimer = 3;
 constexpr UINT_PTR updateApplyTimer = 4;
 constexpr UINT updateCheckInterval = 30 * 60 * 1000;
-constexpr int historyRowHeight = 77;
-constexpr int thumbnailSize = 39;
+constexpr int historyRowHeight = 66;
+constexpr int thumbnailSize = 35;
 constexpr int closeSearchId = 281, optionsId = 282;
 constexpr int defaultWidth = 1156, defaultHeight = 704;
 constexpr int expandId = 226, minimizeId = 227, maximizeId = 228, closeId = 229;
@@ -69,7 +69,7 @@ constexpr int openNotesId = 270, changeNotesId = 271, locateNoteId = 272, syncNo
 constexpr int createGroupId = 274, renameGroupId = 275, deleteGroupId = 276;
 constexpr int groupTreeId = 277, toggleGroupsId = 278, childGroupId = 279, addGroupId = 280;
 constexpr int queueHotkey = 2, pasteSlotHotkey = 10, saveSlotHotkey = 30;
-constexpr int settingsId = 287;
+constexpr int settingsId = 287, featureId = 288;
 enum class Page { Resume, History, Favorites };
 constexpr int searchId = 101, listId = 106;
 constexpr int emptyActionId = 283, filterSummaryId = 284, filtersId = 285, showFavoritesId = 286;
@@ -347,7 +347,11 @@ private:
     std::wstring feedbackText_;
     HWND findButton_ = nullptr, addNote_ = nullptr, copy_ = nullptr, options_ = nullptr;
     HWND history_ = nullptr, favorites_ = nullptr, more_ = nullptr, paste_ = nullptr, pin_ = nullptr;
-    HWND upgrade_ = nullptr, expand_ = nullptr;
+    HWND upgrade_ = nullptr, expand_ = nullptr, feature_ = nullptr;
+    std::array<HWND, kinds.size() + 1> typeButtons_{};
+    std::array<size_t, kinds.size() + 1> typeCounts_{};
+    std::set<uint64_t> featured_;
+    size_t featuredCount_ = 0;
     HWND minimize_ = nullptr, maximize_ = nullptr, close_ = nullptr;
     HWND previous_ = nullptr;
     HFONT font_ = nullptr, strong_ = nullptr, small_ = nullptr, heading_ = nullptr;
@@ -362,7 +366,9 @@ private:
     OpenHotkeys openKeys_ = defaultOpenKeys;
     std::array<bool, 2> registeredKeys_{};
     RECT listBox_{}, previewBox_{}, imageBox_{}, rail_{}, sidebar_{}, searchBox_{};
-    int groupTop_ = 0, footerTop_ = 0;
+    RECT card_{};
+    int groupTop_ = 0, footerTop_ = 0, toolbarBottom_ = 0, actionDivider_ = 0, actionsLeft_ = 0;
+    bool compactActions_ = false;
     size_t pinnedCount_ = 0;
     bool searching_ = false, slim_ = false;
     RECT scrollThumb_{};
@@ -493,7 +499,7 @@ void App::initialize() {
     filters_ = child(0, L"BUTTON", L"筛选与排序", WS_TABSTOP | BS_OWNERDRAW, filtersId);
     more_ = child(0, L"BUTTON", L"更多", WS_TABSTOP | BS_OWNERDRAW, moreId);
     filterSummary_ = child(0, L"BUTTON", L"清除筛选", WS_TABSTOP | BS_OWNERDRAW, filterSummaryId);
-    options_ = child(0, L"BUTTON", L"更多选项", WS_TABSTOP | BS_OWNERDRAW, optionsId);
+    options_ = child(0, L"BUTTON", L"快捷键设置", WS_TABSTOP | BS_OWNERDRAW, optionsId);
     findButton_ = child(0, L"BUTTON", L"查找 (Ctrl+F)", WS_TABSTOP | BS_OWNERDRAW, searchMenuId);
     clearSearch_ = child(0, L"BUTTON", L"退出查找 (Esc)", WS_TABSTOP | BS_OWNERDRAW, closeSearchId);
     addNote_ = child(0, L"BUTTON", L"新建 Markdown (Ctrl+M)", WS_TABSTOP | BS_OWNERDRAW, newMarkdownId);
@@ -501,8 +507,11 @@ void App::initialize() {
     addGroup_ = child(0, L"BUTTON", L"新建分组", WS_TABSTOP | BS_OWNERDRAW, addGroupId);
     tree_.window = child(0, WC_TREEVIEWW, L"收藏分组", WS_TABSTOP | TVS_HASBUTTONS | TVS_LINESATROOT |
         TVS_FULLROWSELECT | TVS_SHOWSELALWAYS | TVS_NOHSCROLL | TVS_NOTOOLTIPS, groupTreeId);
-    TreeView_SetBkColor(tree_.window, background);
+    TreeView_SetBkColor(tree_.window, bayRail);
     TreeView_SetExtendedStyle(tree_.window, TVS_EX_DOUBLEBUFFER, TVS_EX_DOUBLEBUFFER);
+    for (size_t i = 0; i < typeButtons_.size(); ++i)
+        typeButtons_[i] = child(0, L"BUTTON", i ? kinds[i-1].name : L"全部类型",
+            WS_TABSTOP | BS_OWNERDRAW, typeFilterId + static_cast<int>(i));
     list_ = child(0, L"LISTBOX", L"", WS_TABSTOP | LBS_NOTIFY | LBS_OWNERDRAWFIXED |
         LBS_HASSTRINGS | LBS_EXTENDEDSEL | LBS_NOINTEGRALHEIGHT, listId);
     SetWindowSubclass(list_, historyProc, listId, reinterpret_cast<DWORD_PTR>(this));
@@ -520,12 +529,13 @@ void App::initialize() {
     copy_ = child(0, L"BUTTON", L"复制", WS_TABSTOP | BS_OWNERDRAW, copyId);
     pin_ = child(0, L"BUTTON", L"收藏", WS_TABSTOP | BS_OWNERDRAW, pinId);
     edit_ = child(0, L"BUTTON", L"编辑 (Ctrl+E)", WS_TABSTOP | BS_OWNERDRAW, editId);
+    feature_ = child(0, L"BUTTON", L"置顶", WS_TABSTOP | BS_OWNERDRAW, featureId);
     expand_ = child(0, L"BUTTON", L"放大预览", WS_TABSTOP | BS_OWNERDRAW, expandId);
     minimize_ = child(0, L"BUTTON", L"最小化", BS_OWNERDRAW, minimizeId);
     maximize_ = child(0, L"BUTTON", L"最大化", BS_OWNERDRAW, maximizeId);
     close_ = child(0, L"BUTTON", L"关闭", BS_OWNERDRAW, closeId);
     tips_ = ui::createTips(window_, u(350));
-    for (auto control : {more_, filters_, findButton_, clearSearch_, addNote_, edit_, expand_, toggleGroups_,
+    for (auto control : {more_, options_, feature_, filters_, findButton_, clearSearch_, addNote_, edit_, expand_, toggleGroups_,
                          addGroup_, minimize_, maximize_, close_, pin_, paste_, filterSummary_, feedback_}) {
         ui::tip(tips_, control, controlText(control).c_str());
     }
@@ -606,13 +616,13 @@ void App::fonts() {
     };
     make(font_, textSize, FW_NORMAL, textFace);
     make(strong_, textSize, FW_BOLD, textFace);
-    make(small_, labelSize, FW_NORMAL, textFace);
-    make(heading_, headingSize, FW_BOLD, textFace);
-    make(section_, 19, FW_BOLD, textFace);
-    make(rowFont_, 15, FW_NORMAL, textFace);
-    make(wordmark_, 21, FW_BOLD, L"Segoe UI");
-    make(tileFont_, 18, FW_NORMAL, iconFace);
-    make(glyph_, 16, FW_NORMAL, iconFace);
+    make(small_, 12, FW_NORMAL, textFace);
+    make(heading_, 22, FW_BOLD, textFace);
+    make(section_, 18, FW_BOLD, textFace);
+    make(rowFont_, 14, FW_SEMIBOLD, textFace);
+    make(wordmark_, 19, FW_BOLD, L"Segoe UI");
+    make(tileFont_, 20, FW_NORMAL, iconFace);
+    make(glyph_, 17, FW_NORMAL, iconFace);
     make(glyphSmall_, 12, FW_NORMAL, iconFace);
     make(bodyFont_, readingSize, FW_NORMAL, textFace);
     for (HWND control : {search_, history_, favorites_, more_, list_, body_, feedback_, upgrade_, paste_, pin_, expand_}) {
@@ -637,18 +647,16 @@ void App::layout() {
     }
     favoriteLayout_ = favoritesOnly_;
     slim_ = favoritesOnly_ ? folded_ : w < u(880);
-    const bool groupPane = favoritesOnly_ && !folded_ && !expanded_;
-    const int railWidth = slim_ ? u(80) : std::clamp(MulDiv(w, 178, 1000), u(150), u(230));
-    const int listWidth = std::clamp(MulDiv(w, 30, 100), u(224), u(440));
-    const int split = expanded_ ? 0 : railWidth + listWidth;
-    const int inset = w - split < u(380) ? u(15) : w - split < u(500) ? u(24) : u(34);
-    const int left = split + inset, right = w - inset;
+    const bool groupPane = favoritesOnly_ && !slim_ && !expanded_;
     const bool compact = h < u(565);
-    const int navPad = railWidth < u(175) ? u(8) : u(14);
-    const int navTop = compact ? u(62) : u(86);
-    const int navHeight = slim_ ? u(62) : u(42);
-    groupTop_ = navTop + 2 * navHeight + u(compact ? 14 : 28);
-    footerTop_ = h - u(compact ? 64 : 79);
+    const int railWidth = slim_ ? u(66) : std::clamp(MulDiv(w, 205, 1142), u(150), u(245));
+    const int listWidth = std::clamp(MulDiv(w, 318, 1142), u(224), u(448));
+    const int split = expanded_ ? 0 : railWidth + listWidth;
+    const int navPad = railWidth < u(175) ? u(8) : u(13);
+    const int navTop = u(compact ? 60 : 78);
+    const int navHeight = u(42);
+    groupTop_ = navTop + 2 * navHeight + u(compact ? 14 : 24);
+    footerTop_ = h - u(compact ? 51 : 60);
     const auto move = [](HWND control, int x, int y, int width, int height) {
         MoveWindow(control, x, y, (std::max)(1, width), (std::max)(1, height), TRUE);
     };
@@ -658,28 +666,37 @@ void App::layout() {
     };
     rail_ = RECT{0, 0, railWidth, h};
     sidebar_ = RECT{0, 0, split, h};
-    const int listPad = listWidth < u(290) ? u(7) : u(13);
-    listBox_ = RECT{railWidth + listPad, navTop - u(7), split - listPad, h - u(8)};
-    const int barCenter = listBox_.top / 2;
-    searchBox_ = RECT{listBox_.left, barCenter - u(19), listBox_.right, barCenter + u(19)};
-    const bool showFilters = !expanded_ && !searching_ && listBox_.right - listBox_.left >= u(255);
+    const int listPad = u(9);
+    const int header = u(compact ? 55 : 63);
+    listBox_ = RECT{railWidth + listPad, header, split - listPad, h - u(8)};
+    const int barCenter = header / 2;
+    searchBox_ = RECT{listBox_.left, barCenter - u(18), listBox_.right, barCenter + u(18)};
+    const bool showFilters = !expanded_ && !searching_ && listBox_.right - listBox_.left >= u(253);
     const int navWidth = railWidth - 2 * navPad;
     move(history_, navPad, navTop, navWidth, navHeight);
-    move(favorites_, navPad, navTop + navHeight + u(6), navWidth, navHeight);
-    move(toggleGroups_, navPad, footerTop_ + u(6), navWidth, h - footerTop_ - u(12));
-    move(options_, navPad, footerTop_ + u(6), navWidth, h - footerTop_ - u(12));
-    move(addGroup_, railWidth - navPad - u(34), groupTop_ + u(12), u(34), u(32));
-    move(tree_.window, navPad, groupTop_ + u(52), navWidth, footerTop_ - groupTop_ - u(56));
+    move(favorites_, navPad, navTop + navHeight + u(4), navWidth, navHeight);
+    move(toggleGroups_, slim_ ? (railWidth-u(32))/2 : railWidth-navPad-u(32),
+         slim_ ? groupTop_ : (std::max)(u(18), (navTop-u(32))/2), u(32), u(32));
+    move(options_, navPad, footerTop_ + u(8), navWidth, u(35));
+    move(addGroup_, railWidth - navPad - u(32), groupTop_ + u(8), u(32), u(32));
+    const int treeTop = groupTop_ + u(47);
+    move(tree_.window, navPad, treeTop, navWidth, footerTop_ - treeTop - u(5));
     show(history_, !expanded_);
     show(favorites_, !expanded_);
-    show(options_, !expanded_ && !favoritesOnly_);
+    show(options_, !expanded_);
     show(toggleGroups_, !expanded_ && favoritesOnly_);
     show(addGroup_, groupPane);
     show(tree_.window, groupPane);
-    move(filters_, listBox_.right - u(112), barCenter - u(17), u(34), u(34));
+    const int typeHeight = u(compact ? 34 : 39);
+    for (size_t i = 0; i < typeButtons_.size(); ++i) {
+        const int y = treeTop + static_cast<int>(i)*typeHeight;
+        move(typeButtons_[i], navPad, y, navWidth, typeHeight - u(2));
+        show(typeButtons_[i], !expanded_ && !favoritesOnly_ && !slim_ && y + typeHeight <= footerTop_);
+    }
+    move(filters_, listBox_.right - u(104), barCenter - u(16), u(32), u(32));
     show(filters_, showFilters);
-    move(findButton_, listBox_.right - u(75), barCenter - u(17), u(34), u(34));
-    move(addNote_, listBox_.right - u(38), barCenter - u(17), u(34), u(34));
+    move(findButton_, listBox_.right - u(70), barCenter - u(16), u(32), u(32));
+    move(addNote_, listBox_.right - u(36), barCenter - u(16), u(32), u(32));
     move(search_, searchBox_.left + u(33), barCenter - u(10),
          searchBox_.right - searchBox_.left - u(69), u(21));
     move(clearSearch_, searchBox_.right - u(32), barCenter - u(14), u(27), u(28));
@@ -693,35 +710,53 @@ void App::layout() {
         listBox_.top += u(38);
     }
     show(filterSummary_, summary);
+    if (favoritesOnly_ && !searching_) listBox_.top += u(26);
     move(list_, listBox_.left, listBox_.top, listBox_.right - listBox_.left, listBox_.bottom - listBox_.top);
     show(list_, !expanded_ && !visible_.empty());
 
+    // Keep the document and its commands together. Compact widths trade button labels for icons.
     previewBox_ = RECT{split, 0, w, h};
-    imageBox_ = RECT{left, u(expanded_ ? 54 : compact ? 116 : 149), right, footerTop_ - u(12)};
+    const int margin = u(w - split < u(430) ? 8 : 12);
+    card_ = RECT{split + margin, u(32), w - margin, h - margin};
+    const int cardWidth = card_.right - card_.left;
+    const int inset = u(cardWidth < u(400) ? 12 : cardWidth < u(510) ? 18 : 24);
+    const int left = card_.left + inset, right = card_.right - inset;
+    toolbarBottom_ = card_.top + u(compact ? 48 : 56);
+    imageBox_ = RECT{left, toolbarBottom_ + u(expanded_ ? 15 : compact ? 67 : 87),
+                     right, card_.bottom - u(compact ? 12 : 17)};
     move(body_, left, imageBox_.top, right - left, imageBox_.bottom - imageBox_.top);
-    move(upgrade_, w - u(252), u(7), u(110), u(29));
-    move(minimize_, w - u(128), u(6), u(40), u(33));
-    move(maximize_, w - u(88), u(6), u(40), u(33));
-    move(close_, w - u(48), u(6), u(40), u(33));
-    const int actionsRight = expanded_ ? w - u(263) : right;
-    const int actionsTop = u(expanded_ ? 6 : compact ? 40 : 56);
-    move(pin_, actionsRight - u(69), actionsTop, u(34), u(34));
-    move(edit_, actionsRight - u(104), actionsTop, u(34), u(34));
-    move(expand_, actionsRight - u(34), actionsTop, u(34), u(34));
-    const int buttonY = (footerTop_ + h - u(40)) / 2;
-    move(more_, left, buttonY, u(33), u(40));
-    const int primary = u(right - left < u(330) ? 96 : 112);
-    const int copyWidth = u(right - left < u(330) ? 80 : 88);
-    const int actionsX = right - primary - u(10) - copyWidth;
-    move(paste_, right - primary, buttonY, primary, u(40));
-    for (auto control : {copy_, queueButton_}) move(control, actionsX, buttonY, copyWidth, u(40));
-    move(emptyAction_, right - u(146), buttonY, u(146), u(40));
-    // A short notification fits on the action line. In narrow windows reserve
-    // two lines in the metadata area instead of painting over the document.
-    if (right - left < u(480) && !expanded_)
-        move(feedback_, left, u(compact ? 76 : 96), right - left, u(compact ? 38 : 44));
+    move(upgrade_, w - u(248), u(3), u(110), u(26));
+    move(minimize_, w - u(126), u(1), u(40), u(30));
+    move(maximize_, w - u(86), u(1), u(40), u(30));
+    move(close_, w - u(46), u(1), u(40), u(30));
+    compactActions_ = cardWidth < u(404);
+    const int step = u(compactActions_ ? 29 : 34);
+    const int buttonHeight = u(33);
+    const int buttonY = (card_.top + toolbarBottom_ - buttonHeight) / 2;
+    int x = card_.right - u(compactActions_ ? 9 : 17);
+    move(emptyAction_, x-u(142), buttonY, u(142), buttonHeight);
+    const int pasteWidth = u(compactActions_ ? 37 : 83);
+    x -= pasteWidth;
+    move(paste_, x, buttonY, pasteWidth, buttonHeight);
+    const int copyWidth = u(compactActions_ ? 37 : 76);
+    x -= copyWidth + u(compactActions_ ? 5 : 8);
+    for (auto control : {copy_, queueButton_}) move(control, x, buttonY, copyWidth, buttonHeight);
+    actionDivider_ = x - u(compactActions_ ? 5 : 11);
+    x = actionDivider_ - u(compactActions_ ? 5 : 11);
+    const auto tool = [&](HWND control) {
+        x -= step;
+        move(control, x, buttonY, step - u(1), buttonHeight);
+    };
+    tool(edit_);
+    tool(pin_);
+    if (favoritesOnly_) tool(feature_);
+    tool(expand_);
+    tool(more_);
+    actionsLeft_ = x;
+    if (expanded_)
+        move(feedback_, left, buttonY + u(5), actionsLeft_ - left - u(5), u(24));
     else
-        move(feedback_, left + u(40), buttonY, actionsX - left - u(48), u(40));
+        move(feedback_, left, imageBox_.top - u(compact ? 28 : 34), right - left, u(compact ? 25 : 30));
     InvalidateRect(window_, nullptr, FALSE);
 }
 
@@ -744,20 +779,26 @@ void App::draw(HDC dc) {
     const int left = imageBox_.left, right = imageBox_.right, h = bounds.bottom;
     const bool compact = h < u(565);
     const int stroke = (std::max)(1, u(1));
+    fill(dc, previewBox_, bayWorkspace);
+    rounded(dc, card_, u(26), panel, bayEdge);
     if (!expanded_) {
-        fill(dc, rail_, background);
-        for (const int x : {rail_.right, sidebar_.right}) fill(dc, RECT{x-stroke,0,x,h}, line);
+        fill(dc, rail_, bayRail);
+        for (const int x : {rail_.right, sidebar_.right}) fill(dc, RECT{x-stroke,0,x,h}, bayEdge);
         const int cy = (searchBox_.top + searchBox_.bottom) / 2;
-        const int logoX = slim_ ? (rail_.right - u(28)) / 2 : (rail_.right < u(175) ? u(15) : u(25));
-        DrawIconEx(dc, logoX, cy - u(14), icon_, u(28), u(28), 0, nullptr, DI_NORMAL);
-        if (!slim_) drawText(dc, wordmark_, ink, L"CopiPop", RECT{logoX + u(39), 0, rail_.right - u(4), 2 * cy});
-        if (favoritesOnly_) {
-            const int x = rail_.right < u(175) ? u(12) : u(17);
-            fill(dc, RECT{x,footerTop_,rail_.right-x,footerTop_+stroke}, line);
-            if (!folded_) {
-                fill(dc, RECT{x,groupTop_,rail_.right-x,groupTop_+stroke}, line);
-                drawText(dc, small_, muted, L"收藏分组", RECT{x+u(6),groupTop_+u(12),rail_.right-u(46),groupTop_+u(44)});
-            }
+        const int brandY = u(compact ? 30 : 39);
+        const bool tightBrand = !slim_ && rail_.right < u(190);
+        const int logoSize = u(tightBrand ? 26 : 30);
+        const int logoX = slim_ ? (rail_.right - logoSize) / 2 : u(tightBrand ? 10 : 23);
+        DrawIconEx(dc, logoX, brandY - logoSize/2, icon_, logoSize, logoSize, 0, nullptr, DI_NORMAL);
+        if (!slim_) {
+            const int brandEnd = rail_.right - u(favoritesOnly_ ? 46 : 8);
+            drawText(dc, tightBrand ? strong_ : wordmark_, ink, L"CopiPop",
+                     RECT{logoX + logoSize + u(tightBrand ? 5 : 8), 0, brandEnd, 2*brandY});
+            const int x = u(rail_.right < u(175) ? 9 : 14);
+            fill(dc, RECT{x,footerTop_,rail_.right-x,footerTop_+stroke}, bayRule);
+            fill(dc, RECT{x,groupTop_,rail_.right-x,groupTop_+stroke}, bayRule);
+            drawText(dc, small_, muted, favoritesOnly_ ? L"收藏分组" : L"按类型筛选",
+                     RECT{x+u(12),groupTop_,rail_.right-u(44),groupTop_+u(47)});
         }
         if (searching_) {
             rounded(dc, searchBox_, u(16), panel, GetFocus() == search_ ? accent : line);
@@ -765,7 +806,7 @@ void App::draw(HDC dc) {
                 searchBox_.left+u(34),searchBox_.bottom}, centered);
         } else {
             const bool filtered = typeFilter_ || timeFilter_ || !sourceFilter_.empty();
-            std::wstring label = !folder_.empty() ? std::filesystem::path(folder_).filename().wstring() :
+            const std::wstring label = !folder_.empty() ? std::filesystem::path(folder_).filename().wstring() :
                 rootOnly_ ? L"未分组" : favoritesOnly_ ? L"全部收藏" : L"历史记录";
             const bool narrow = listBox_.right - listBox_.left < u(265);
             const auto face = narrow ? strong_ : section_;
@@ -774,14 +815,21 @@ void App::draw(HDC dc) {
             const auto old = SelectObject(dc, face);
             GetTextExtentPoint32W(dc, label.c_str(), static_cast<int>(label.size()), &size);
             SelectObject(dc, old);
-            const int x = listBox_.left + u(narrow ? 4 : 11);
+            const int x = listBox_.left + u(narrow ? 4 : 14);
             const int badgeWidth = u(15 + static_cast<int>(count.size()) * 8);
             const int end = (std::min)(x + static_cast<int>(size.cx) + u(2),
-                static_cast<int>(listBox_.right) - u(IsWindowVisible(filters_) ? 122 : 85) - badgeWidth);
+                static_cast<int>(listBox_.right) - u(IsWindowVisible(filters_) ? 116 : 81) - badgeWidth);
             drawText(dc, face, ink, label, RECT{x,0,end,2*cy});
-            const RECT tag{end+u(7),cy-u(11),end+u(7)+badgeWidth,cy+u(12)};
-            rounded(dc, tag, u(10), filtered ? tabTrack : background, filtered ? tabTrack : background);
+            const RECT tag{end+u(7),cy-u(11),end+u(7)+badgeWidth,cy+u(11)};
+            rounded(dc, tag, u(12), filtered ? tabTrack : bayWorkspace, filtered ? tabTrack : bayWorkspace);
             drawText(dc, small_, filtered ? selectedInk : muted, count, tag, centered);
+            if (favoritesOnly_ && !visible_.empty()) {
+                const int top = listBox_.top - u(28);
+                const auto group = featuredCount_ ? L"已置顶 " + std::to_wstring(featuredCount_) : L"全部条目";
+                if (featuredCount_) drawText(dc, glyphSmall_, muted, L"\uE718",
+                    RECT{x,top,x+u(15),listBox_.top-u(4)}, centered);
+                drawText(dc, small_, muted, group, RECT{x+u(featuredCount_ ? 20 : 0),top,listBox_.right,listBox_.top-u(4)});
+            }
         }
         if (visible_.empty()) {
             RECT textArea = listBox_;
@@ -791,22 +839,42 @@ void App::draw(HDC dc) {
             drawText(dc, font_, muted, help, textArea, DT_CENTER | DT_WORDBREAK | DT_NOPREFIX);
         }
     }
-    if (expanded_ && emptyHint_.empty()) {
-        drawText(dc, strong_, ink, previewTitle_, RECT{left,u(6),bounds.right-u(380),u(40)});
-    } else if (emptyHint_.empty()) {
-        const int titleY = u(compact ? 57 : 73);
-        const bool narrow = right - left < u(380);
-        drawText(dc, narrow ? strong_ : heading_, ink, previewTitle_,
-            RECT{left,titleY-u(19),right-u(111),titleY+u(19)});
-        if (!previewDetails_.empty() && (feedbackText_.empty() || right-left >= u(480))) {
-            const int y = titleY + u(compact ? 29 : 37);
-            if (previewKind_ == Kind::Files) drawFolder(dc, left+u(10), y, muted);
-            else drawText(dc, glyph_, muted, badgeFor(previewKind_).glyph,
-                RECT{left,y-u(11),left+u(21),y+u(11)}, centered);
-            drawText(dc, small_, muted, previewDetails_, RECT{left+u(27),y-u(11),right,y+u(11)});
+    const int barTop = card_.top;
+    const int barY = (barTop + toolbarBottom_)/2;
+    fill(dc, RECT{card_.left+stroke,toolbarBottom_,card_.right-stroke,toolbarBottom_+stroke}, bayEdge);
+    if (emptyHint_.empty()) {
+        fill(dc, RECT{actionDivider_,barY-u(9),actionDivider_+stroke,barY+u(9)}, bayEdge);
+    }
+    if (expanded_) {
+        if (feedbackText_.empty()) drawText(dc, strong_, ink, previewTitle_,
+            RECT{left,barTop,actionsLeft_-u(8),toolbarBottom_});
+    } else {
+        if (actionsLeft_ - left >= u(72)) {
+            drawText(dc, glyph_, muted, favoritesOnly_ ? L"\uE734" : L"\uE81C",
+                     RECT{left,barTop,left+u(18),toolbarBottom_}, centered);
+            drawText(dc, small_, muted, favoritesOnly_ ? L"收藏" : L"历史",
+                     RECT{left+u(24),barTop,left+u(55),toolbarBottom_});
+            if (actionsLeft_ - left >= u(118)) {
+                const auto where = !folder_.empty() ? std::filesystem::path(folder_).filename().wstring() :
+                    favoritesOnly_ ? (rootOnly_ ? L"未分组" : L"全部收藏") :
+                    typeFilter_ ? kinds[typeFilter_-1].name : L"全部类型";
+                drawText(dc, glyphSmall_, muted, L"\uE76C", RECT{left+u(55),barTop,left+u(70),toolbarBottom_}, centered);
+                drawText(dc, small_, muted, where, RECT{left+u(76),barTop,actionsLeft_-u(7),toolbarBottom_});
+            }
+        }
+        if (emptyHint_.empty()) {
+            const int titleY = toolbarBottom_ + u(compact ? 21 : 32);
+            drawText(dc, right-left < u(355) ? section_ : heading_, ink, previewTitle_,
+                RECT{left,titleY-u(18),right,titleY+u(18)});
+            if (!previewDetails_.empty() && feedbackText_.empty()) {
+                const int y = toolbarBottom_ + u(compact ? 47 : 63);
+                if (previewKind_ == Kind::Files) drawFolder(dc, left+u(10), y, muted);
+                else drawText(dc, glyph_, muted, badgeFor(previewKind_).glyph,
+                    RECT{left,y-u(11),left+u(19),y+u(11)}, centered);
+                drawText(dc, small_, muted, previewDetails_, RECT{left+u(25),y-u(11),right,y+u(11)});
+            }
         }
     }
-    fill(dc, RECT{left, footerTop_, right, footerTop_+stroke}, line);
     if (image_) {
         BITMAP bitmap{};
         if (GetObjectW(image_, sizeof(bitmap), &bitmap) == sizeof(bitmap)) {
@@ -877,17 +945,16 @@ bool App::drawItem(const DRAWITEMSTRUCT& item) {
         const bool hover = !disabled && PtInRect(&r, pointer);
         const int mid = (r.left + r.right) / 2;
         if (id == historyId || id == favoritesId) {
-            fill(dc, r, background);
+            fill(dc, r, bayRail);
             if (active || pressed || hover) {
-                const auto color = pressed ? selectedInk : active ? accent : tabTrack;
+                const auto color = pressed ? selectedInk : active ? bayNavigation : tabTrack;
                 rounded(dc, r, u(18), color, color);
             }
             const COLORREF tone = active || pressed ? panel : ink;
             const auto text = id == historyId ? L"历史" : L"收藏";
             const auto icon = id == historyId ? L"\uE81C" : active ? L"\uE735" : L"\uE734";
             if (slim_) {
-                drawText(dc, tileFont_, tone, icon, RECT{0,u(7),r.right,u(34)}, centered);
-                drawText(dc, active ? strong_ : font_, tone, text, RECT{0,u(32),r.right,r.bottom-u(4)}, centered);
+                drawText(dc, tileFont_, tone, icon, r, centered);
             } else {
                 drawText(dc, glyph_, tone, icon, RECT{u(13),0,u(35),r.bottom}, centered);
                 drawText(dc, active ? strong_ : rowFont_, tone, text, RECT{u(45),0,r.right-u(42),r.bottom});
@@ -895,27 +962,38 @@ bool App::drawItem(const DRAWITEMSTRUCT& item) {
                 drawText(dc, small_, active || pressed ? panel : muted, std::to_wstring(count),
                     RECT{r.right-u(50),0,r.right-u(13),r.bottom}, DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
             }
+        } else if (id >= typeFilterId && id < typeFilterId + typeButtons_.size()) {
+            const auto index = id - typeFilterId;
+            const bool chosen = typeFilter_ == index;
+            fill(dc, r, bayRail);
+            if (chosen || hover || pressed) {
+                const auto tint = chosen ? bayGroup : tabTrack;
+                rounded(dc, r, u(16), tint, tint);
+            }
+            const auto tone = chosen ? selectedInk : muted;
+            const auto symbol = index ? badgeFor(kinds[index-1].kind).glyph : L"\uE8A9";
+            drawText(dc, glyph_, tone, symbol, RECT{u(12),0,u(33),r.bottom}, centered);
+            drawText(dc, chosen ? strong_ : font_, chosen ? selectedInk : ink,
+                index ? kinds[index-1].name : L"全部类型", RECT{u(40),0,r.right-u(36),r.bottom});
+            drawText(dc, small_, tone, std::to_wstring(typeCounts_[index]),
+                RECT{r.right-u(40),0,r.right-u(11),r.bottom}, DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
         } else if (id == toggleGroupsId || id == addGroupId || id == optionsId) {
-            fill(dc, r, background);
+            fill(dc, r, bayRail);
+            if (hover || pressed) rounded(dc, r, u(14), tabTrack, tabTrack);
             const auto tone = hover || pressed ? accent : muted;
+            const int cy = r.bottom/2;
             if (id == addGroupId) {
-                if (hover || pressed) rounded(dc, r, u(12), tabTrack, tabTrack);
-                drawFolder(dc, mid-u(2), r.bottom/2-u(2), tone, true);
+                drawFolder(dc, mid-u(2), cy-u(2), tone, true);
+            } else if (id == optionsId) {
+                const int cx = slim_ ? mid : u(22);
+                drawText(dc, glyph_, tone, L"\uE713", RECT{cx-u(11),0,cx+u(11),r.bottom}, centered);
+                if (!slim_) drawText(dc, font_, tone, L"快捷键设置", RECT{u(42),0,r.right,r.bottom});
             } else {
-                const int cx = slim_ ? mid : u(21);
-                const int cy = slim_ ? (r.bottom / 2 - u(10)) : r.bottom / 2;
-                const auto label = id == optionsId ? (slim_ ? L"选项" : L"更多选项") : slim_ ? L"分组" : L"收起分组";
-                if (id == optionsId) drawText(dc, glyph_, tone, L"\uE713",
-                    RECT{cx-u(11),cy-u(11),cx+u(11),cy+u(11)}, centered);
-                else {
-                    // A panel with its own directional arrow, independent of the overflow menu.
-                    rounded(dc, RECT{cx-u(8),cy-u(8),cx+u(9),cy+u(8)}, u(5), background, tone);
-                    fill(dc, RECT{cx-u(3),cy-u(7),cx-u(3)+(std::max)(1,u(1)),cy+u(7)}, tone);
-                    drawText(dc, glyphSmall_, tone, slim_ ? L"\uE76C" : L"\uE76B",
-                        RECT{cx-u(3),cy-u(7),cx+u(9),cy+u(7)}, centered);
-                }
-                if (slim_) drawText(dc, small_, tone, label, RECT{0,cy+u(9),r.right,cy+u(30)}, centered);
-                else drawText(dc, font_, tone, label, RECT{u(40),0,r.right,r.bottom});
+                const auto color = hover || pressed ? tabTrack : bayRail;
+                rounded(dc, RECT{mid-u(9),cy-u(8),mid+u(10),cy+u(9)}, u(6), color, tone);
+                fill(dc, RECT{mid-u(3),cy-u(7),mid-u(3)+(std::max)(1,u(1)),cy+u(8)}, tone);
+                drawText(dc, glyphSmall_, tone, slim_ ? L"\uE76C" : L"\uE76B",
+                    RECT{mid-u(3),cy-u(7),mid+u(10),cy+u(7)}, centered);
             }
         } else if (id == filterSummaryId) {
             fill(dc, r, panel);
@@ -923,24 +1001,25 @@ bool App::drawItem(const DRAWITEMSTRUCT& item) {
             drawText(dc, small_, selectedInk, activeFilters_, RECT{u(10),0,r.right-u(32),r.bottom});
             drawText(dc, glyphSmall_, selectedInk, L"\uE8BB", RECT{r.right-u(31),0,r.right-u(4),r.bottom}, centered);
         } else if (id == pasteId || id == copyId || id == queueId || id == upgradeId || id == emptyActionId) {
-            fill(dc, r, panel);
+            fill(dc, r, id == upgradeId ? bayWorkspace : panel);
             const bool secondary = id == copyId || id == queueId;
             const auto color = disabled ? background : id == upgradeId ? (pressed ? apricotPressed : apricot)
                 : secondary ? (pressed ? tabTrack : hover ? background : panel)
                 : pressed ? selectedInk : hover ? accentHover : accent;
-            rounded(dc, r, u(buttonDiameter), color, secondary ? (hover ? accent : outline) : color);
+            rounded(dc, r, u(buttonDiameter), color, secondary ? (hover ? accent : bayEdge) : color);
             const auto textColor = disabled ? muted : secondary || id == upgradeId ? ink : panel;
-            if (id == pasteId && !multiple_) {
-                drawText(dc, strong_, textColor, L"粘贴", RECT{mid-u(33),0,mid+u(5),r.bottom}, centered);
-                drawText(dc, glyphSmall_, textColor, L"\uE751", RECT{mid+u(10),0,mid+u(32),r.bottom}, centered);
-            } else if (secondary) {
-                drawText(dc, glyph_, textColor, id == queueId ? L"\uE8FD" : L"\uE8C8",
-                         RECT{mid-u(30),0,mid-u(6),r.bottom}, centered);
-                drawText(dc, font_, textColor, id == queueId ? L"队列" : L"复制",
-                         RECT{mid,0,mid+u(32),r.bottom}, centered);
+            if (compactActions_ && (id == pasteId || secondary)) {
+                drawText(dc, glyph_, textColor, id == pasteId ? L"\uE77F" :
+                         id == queueId ? L"\uE8FD" : L"\uE8C8", r, centered);
+            } else if (secondary || (id == pasteId && !multiple_)) {
+                drawText(dc, glyph_, textColor, id == pasteId ? L"\uE77F" :
+                         id == queueId ? L"\uE8FD" : L"\uE8C8", RECT{mid-u(28),0,mid-u(7),r.bottom}, centered);
+                drawText(dc, id == pasteId ? strong_ : font_, textColor, id == pasteId ? L"粘贴" :
+                         id == queueId ? L"队列" : L"复制", RECT{mid-u(2),0,mid+u(30),r.bottom}, centered);
             } else drawText(dc, strong_, textColor, controlText(item.hwndItem), r, centered);
         } else {
-            fill(dc, r, panel);
+            const bool caption = id == minimizeId || id == maximizeId || id == closeId;
+            fill(dc, r, caption ? bayWorkspace : panel);
             if (pressed || hover) {
                 const auto color = id == closeId ? RGB(206,50,58) : pressed ? tabTrack : background;
                 rounded(dc, r, u(12), color, color);
@@ -956,6 +1035,13 @@ bool App::drawItem(const DRAWITEMSTRUCT& item) {
             case closeSearchId: symbol = L"\uE8BB"; break;
             case newMarkdownId: symbol = L"\uE710"; break;
             case editId: symbol = L"\uE70F"; break;
+            case featureId:
+                symbol = L"\uE718";
+                if (featured_.count(current())) {
+                    color = accent;
+                    rounded(dc, r, u(15), selected, selected);
+                }
+                break;
             case pinId:
                 if (controlText(item.hwndItem) == L"取消收藏") { symbol = L"\uE735"; color = gold; }
                 else symbol = L"\uE734";
@@ -995,8 +1081,7 @@ void App::drawHistoryRow(HDC dc, const RECT& area, size_t index, bool highlighte
     if (scrolling) card.right -= u(6);
     const int middle = (area.top + area.bottom) / 2;
     if (highlighted) {
-        rounded(dc, card, u(22), selected, selected);
-        rounded(dc, RECT{card.left,middle-u(12),card.left+u(3),middle+u(12)}, u(3), accent, accent);
+        rounded(dc, card, u(18), selected, selected);
     }
     const bool narrow = card.right - card.left < u(252);
     const int size = u(thumbnailSize);
@@ -1012,22 +1097,24 @@ void App::drawHistoryRow(HDC dc, const RECT& area, size_t index, bool highlighte
         }
     }
     if (!image) {
-        const auto surface = highlighted ? accent : row.badge.background;
-        rounded(dc, tile, u(20), surface, surface);
-        if (row.kind == Kind::Files) drawFolder(dc, x+size/2, middle, highlighted ? panel : row.badge.foreground);
-        else drawText(dc, row.badge.icon ? tileFont_ : strong_, highlighted ? panel : row.badge.foreground,
-            row.badge.glyph, tile, centered);
+        if (row.kind == Kind::Files) {
+            const auto surface = highlighted ? panel : row.badge.background;
+            rounded(dc, tile, u(20), surface, surface);
+            drawFolder(dc, x+size/2, middle, row.badge.foreground);
+        } else sea::paintBadge(dc, tile, row.badge, highlighted, tileFont_, strong_, icon_);
     }
     int right = card.right - u(10);
     if (row.pinned && !favoritesOnly_) {
         drawText(dc, glyphSmall_, gold, L"\uE735", RECT{right-u(19),area.top,right,area.bottom}, centered);
         right -= u(22);
-    } else if (highlighted && !narrow) {
-        drawText(dc, glyphSmall_, ink, L"\uE76C", RECT{right-u(20),area.top,right,area.bottom}, centered);
-        right -= u(22);
+    } else if (index < featuredCount_) {
+        drawText(dc, glyphSmall_, accent, L"\uE718", RECT{right-u(17),area.top,right,area.bottom}, centered);
+        right -= u(19);
+        if (index + 1 == featuredCount_ && index + 1 < visible_.size())
+            fill(dc, RECT{card.left+u(9),area.bottom-u(1),card.right-u(9),area.bottom}, bayEdge);
     }
     const int left = tile.right + u(narrow ? 9 : 13);
-    drawText(dc, highlighted ? strong_ : rowFont_, highlighted ? selectedInk : ink,
+    drawText(dc, rowFont_, highlighted ? selectedInk : ink,
         row.title, RECT{left,middle-u(23),right,middle});
     drawText(dc, small_, highlighted ? selectedMuted : muted, row.subtitle, RECT{left,middle+u(3),right,middle+u(24)});
 }
@@ -1392,8 +1479,8 @@ LRESULT App::treeNotify(const NMHDR& header) {
         const bool active = TreeView_GetSelection(tree_.window) == node;
         const bool drop = TreeView_GetDropHilight(tree_.window) == node;
         const auto tone = drop ? panel : active ? selectedInk : ink;
-        fill(dc, area, background);
-        if (active || drop) rounded(dc, area, u(12), drop ? accent : tabTrack, drop ? accent : tabTrack);
+        fill(dc, area, bayRail);
+        if (active || drop) rounded(dc, area, u(17), drop ? accent : bayGroup, drop ? accent : bayGroup);
         if (active && !drop && GetFocus() == tree_.window)
             ui::focusRing(dc, area, u(1), u(12), accent);
         const int indent = TreeView_GetIndent(tree_.window);
@@ -1413,6 +1500,8 @@ LRESULT App::treeNotify(const NMHDR& header) {
             if (row->key.empty() || row->key == GroupTree::rootOnly)
                 drawText(dc, glyph_, iconColor, row->key.empty() ? L"\uE734" : L"\uE8FD",
                          RECT{x,area.top,x+u(19),area.bottom}, centered);
+            else if (row->label.find(L"快捷键") != std::wstring::npos)
+                drawText(dc, glyph_, iconColor, L"\uE765", RECT{x,area.top,x+u(19),area.bottom}, centered);
             else drawFolder(dc, x+u(9), (area.top+area.bottom)/2, iconColor);
         }
         const int countWidth = u(row->count >= 1000 ? 42 : row->count >= 100 ? 34 : 26);
@@ -1614,8 +1703,13 @@ void App::rebuildList(uint64_t focus) {
     const int64_t threshold = timeFilter_ ? now - timeRanges[timeFilter_] : 0;
     std::vector<const Clip*> matches;
     pinnedCount_ = 0;
+    typeCounts_.fill(0);
+    typeCounts_[0] = store_.items().size();
     for (const auto& item : store_.items()) {
         if (item.pinned) ++pinnedCount_;
+        // kinds[] is in persisted Kind order, with the aggregate button at index zero.
+        const auto type = static_cast<size_t>(item.kind) + 1;
+        if (type < typeCounts_.size()) ++typeCounts_[type];
         if ((favoritesOnly_ && !item.pinned) || (rootOnly_ && !item.group.empty()) ||
             (!folder_.empty() && folder_ != item.group) ||
             (typeFilter_ && kinds[typeFilter_ - 1].kind != item.kind) ||
@@ -1630,6 +1724,17 @@ void App::rebuildList(uint64_t focus) {
             return CompareStringEx(LOCALE_NAME_USER_DEFAULT, NORM_IGNORECASE | SORT_DIGITSASNUMBERS,
                 left->title.c_str(), -1, right->title.c_str(), -1, nullptr, nullptr, 0) == CSTR_LESS_THAN;
         });
+    }
+    // Sort within each section, keeping the native list free of synthetic heading rows.
+    featuredCount_ = 0;
+    featured_.clear();
+    if (favoritesOnly_) {
+        featured_ = store_.favoritePins();
+        if (!featured_.empty()) {
+            const auto rest = std::stable_partition(matches.begin(), matches.end(),
+                [this](const Clip* item) { return featured_.count(item->id) != 0; });
+            featuredCount_ = static_cast<size_t>(rest - matches.begin());
+        }
     }
     SendMessageW(list_, WM_SETREDRAW, FALSE, 0);
     SendMessageW(list_, LB_RESETCONTENT, 0, 0);
@@ -1670,6 +1775,9 @@ void App::rebuildList(uint64_t focus) {
     InvalidateRect(window_, &sidebar_, FALSE);
     InvalidateRect(history_, nullptr, FALSE);
     InvalidateRect(favorites_, nullptr, FALSE);
+    if (!favoritesOnly_) {
+        for (auto button : typeButtons_) InvalidateRect(button, nullptr, FALSE);
+    }
     preview();
 }
 
@@ -1693,6 +1801,16 @@ void App::preview() {
     EnableWindow(pin_, have && ids.size() == 1);
     ShowWindow(pin_, have && ids.size() == 1 ? SW_SHOWNA : SW_HIDE);
     ShowWindow(edit_, have && ids.size() == 1 ? SW_SHOWNA : SW_HIDE);
+    const bool canFeature = favoritesOnly_ && have && ids.size() == 1;
+    ShowWindow(feature_, canFeature ? SW_SHOWNA : SW_HIDE);
+    if (canFeature) {
+        const auto action = featured_.count(clip->id) ? L"取消置顶" : L"置顶";
+        if (controlText(feature_) != action) {
+            SetWindowTextW(feature_, action);
+            ui::tip(tips_, feature_, action, true);
+            InvalidateRect(feature_, nullptr, FALSE);
+        }
+    }
     if (have && lastPinned_ != clip->pinned) {
         lastPinned_ = clip->pinned;
         SetWindowTextW(pin_, clip->pinned ? L"取消收藏" : L"收藏");
@@ -1725,12 +1843,12 @@ void App::preview() {
                                         (today ? L"今天 %H:%M" : L"%Y-%m-%d %H:%M");
             previewDetails_ += L"  ·  " + formatTime(clip->copied, stamp);
         }
-        if (!clip->group.empty()) {
+        if (!clip->group.empty() && (!favoritesOnly_ || folder_.empty())) {
             const auto group = imageBox_.right - imageBox_.left < u(382) ?
                 std::filesystem::path(clip->group).filename().wstring() : clip->group;
             previewDetails_ += L"  ·  " + group;
         }
-        else if (!clip->source.empty() && clip->source != L"Markdown") previewDetails_ += L"  ·  " + sourceName(clip->source);
+        else if (clip->group.empty() && !clip->source.empty() && clip->source != L"Markdown") previewDetails_ += L"  ·  " + sourceName(clip->source);
         text = clip->text;
         if (imageId && !image_) text = L"此图片暂时无法预览，仍可尝试粘贴。";
         if (!clip->tags.empty()) text += L"\r\n标签  " + clip->tags;
@@ -2204,6 +2322,7 @@ void App::actions(HWND anchor, bool forSelection, bool tray, bool onlyFilters) {
             add(menu, editMarkdownId, entry->kind == Kind::RichText ? L"从纯文本新建 Markdown 副本" : L"用 Markdown 编辑");
         add(menu, pinId, entry && entry->pinned ? L"取消收藏并移除收藏文件" : L"收藏", ids.size() == 1);
         if (entry && entry->pinned && ids.size() == 1) {
+            if (favoritesOnly_) add(menu, featureId, featured_.count(entry->id) ? L"取消置顶" : L"置顶");
             add(menu, locateNoteId, L"在文件夹中显示 Markdown 文件");
             if (HMENU sub = CreatePopupMenu()) {
                 menuFolders = store_.groups();
@@ -2311,22 +2430,17 @@ void App::actions(HWND anchor, bool forSelection, bool tray, bool onlyFilters) {
         add(menu, exitId, L"退出 CopiPop");
     }
     POINT point{};
-    const bool footer = anchor == more_ || anchor == options_;
-    if (anchor == filters_) {
+    if (anchor == filters_ || anchor == more_) {
         RECT bounds{};
         GetWindowRect(anchor, &bounds);
         point = POINT{bounds.left, bounds.bottom + u(4)};
-    } else if (footer) {
-        RECT bounds{};
-        GetWindowRect(anchor, &bounds);
-        point = POINT{bounds.left, bounds.top - u(5)};
     } else {
         GetCursorPos(&point);
     }
     if (tray) SetForegroundWindow(window_);
     busy_ = true;
     const auto command = static_cast<UINT>(TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON |
-        (footer ? TPM_BOTTOMALIGN : TPM_TOPALIGN), point.x, point.y, 0, window_, nullptr));
+        TPM_TOPALIGN, point.x, point.y, 0, window_, nullptr));
     busy_ = false;
     DestroyMenu(menu);
     if (tray) PostMessageW(window_, WM_NULL, 0, 0);
@@ -2425,7 +2539,6 @@ void App::doCommand(int command) {
     case newMarkdownId: edit(true, true); break;
     case editMarkdownId: edit(false, true); break;
     case moreId: actions(more_, false); break;
-    case optionsId: actions(options_, false); break;
     case toggleGroupsId:
         folded_ = !folded_;
         SetWindowTextW(toggleGroups_, folded_ ? L"展开分组" : L"收起分组");
@@ -2484,6 +2597,15 @@ void App::doCommand(int command) {
         queuePosition_ = 0;
         if (!queue_.empty()) status(L"队列已就绪，Ctrl+Alt+B 逐条粘贴。");
         break;
+    case featureId: {
+        const auto id = current();
+        if (!favoritesOnly_ || !id || selectedIds().size() != 1) break;
+        const bool enable = featured_.count(id) == 0;
+        if (!store_.setFavoritePin(id, enable)) { status(L"无法修改置顶状态。", true); break; }
+        rebuildList(id);
+        focusList();
+        break;
+    }
     case pinId: {
         const auto* entry = find(current());
         if (!entry || selectedIds().size() != 1) break;
@@ -2566,6 +2688,7 @@ void App::doCommand(int command) {
         }
         break;
     }
+    case optionsId:
     case settingsId: {
         busy_ = true;
         const bool saved = editOpenKeys(window_, openKeys_, [this](const OpenHotkeys& keys) {
@@ -2637,7 +2760,10 @@ void App::restoreFavoriteScroll() {
         RECT bounds{};
         GetClientRect(list_, &bounds);
         const int row = u(historyRowHeight);
-        const int limit = std::max<int>(0, static_cast<int>(visible_.size()) * row - bounds.bottom);
+        const int pixels = std::max<int>(0, static_cast<int>(visible_.size()) * row - bounds.bottom);
+        // A native keyboard scroll can leave a partial row of space at the bottom.
+        // Keep that exact anchor on reopen, but clamp smooth wheel offsets to the last pixel.
+        const int limit = view.offset ? pixels : ((pixels + row - 1) / row) * row;
         const int pos = (std::min)(limit, static_cast<int>(top - visible_.begin()) * row +
             u((std::min)(view.offset, historyRowHeight - 1)));
         historyViewport_.rowOffset = pos % row;
@@ -2820,7 +2946,7 @@ LRESULT App::process(UINT message, WPARAM wParam, LPARAM lParam) {
         }
         if (!PtInRect(&bounds, pt)) break;
         if (searching_ && !expanded_ && PtInRect(&searchBox_, pt)) return HTCLIENT;
-        if (pt.y < u(43) || (!expanded_ && pt.x < sidebar_.right && pt.y < listBox_.top)) {
+        if (pt.y < u(32) || (!expanded_ && pt.x < sidebar_.right && pt.y < listBox_.top)) {
             if (ChildWindowFromPointEx(window_, pt, CWP_SKIPINVISIBLE) == window_) return HTCAPTION;
         }
         return HTCLIENT;

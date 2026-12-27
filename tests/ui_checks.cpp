@@ -473,6 +473,76 @@ struct AppTests {
         app.status(L"");
     }
 
+    void sunnyBayChecks() {
+        // Measure the native client, not the Windows resize border around it.
+        view(nullptr, 1142, 697);
+        CHECK(app.rail_.right == 205 && app.sidebar_.right == 523);
+        CHECK(app.imageBox_.right - app.imageBox_.left == 547);
+        CHECK(app.imageBox_.bottom - app.imageBox_.top >= 487);
+        // Paint only the sampled pixel into a private DC, independent of screen visibility.
+        const auto dc = CreateCompatibleDC(nullptr);
+        const auto sample = CreateBitmap(1, 1, 1, 32, nullptr);
+        CHECK(dc && sample);
+        const auto original = SelectObject(dc, sample);
+        const auto pixel = [&](int x, int y) {
+            SetViewportOrgEx(dc, -x, -y, nullptr);
+            app.draw(dc);
+            return GetPixel(dc, x, y);
+        };
+        CHECK(pixel(4, 70) == RGB(237,244,253));
+        CHECK(pixel(210, 70) == RGB(255,255,255));
+        CHECK(pixel(528, 70) == RGB(243,246,251));
+        CHECK(pixel(545, 70) == RGB(255,255,255));
+        SelectObject(dc, original);
+        DeleteObject(sample);
+        DeleteDC(dc);
+        CHECK(!IsWindowVisible(app.search_) && IsWindowVisible(app.options_));
+        CHECK(IsWindowVisible(app.typeButtons_[0]) && IsWindowVisible(app.typeButtons_.back()));
+        SendMessageW(app.typeButtons_[1], BM_CLICK, 0, 0);
+        CHECK(app.typeFilter_ == 1 && app.visible_.size() == 4);
+        SendMessageW(app.typeButtons_[0], BM_CLICK, 0, 0);
+        CHECK(!app.typeFilter_ && app.visible_.size() == 10);
+
+        command(favoritesId);
+        app.rebuildList(2);
+        CHECK(!IsWindowVisible(app.typeButtons_[0]) && IsWindowVisible(app.feature_));
+        const auto doc = qa::relativeBox(window, app.markdown_);
+        const auto paste = qa::relativeBox(window, app.paste_);
+        const auto copy = qa::relativeBox(window, app.copy_);
+        CHECK(doc.top == app.imageBox_.top && doc.bottom == app.imageBox_.bottom);
+        CHECK(paste.bottom < doc.top && copy.right < paste.left && paste.top == copy.top);
+        CHECK(qa::relativeBox(window, app.toggleGroups_).bottom < qa::relativeBox(window, app.history_).top);
+        CHECK(qa::relativeBox(window, app.options_).top > qa::relativeBox(window, app.tree_.window).bottom);
+        CHECK(app.featuredCount_ == 0 && app.visible_.front().id == 1);
+        const auto path = app.store_.favoriteFile(2);
+        SendMessageW(app.feature_, BM_CLICK, 0, 0);
+        CHECK(app.featuredCount_ == 1 && app.visible_.front().id == 2 && app.current() == 2);
+        CHECK(controlText(app.feature_) == L"取消置顶" && controlText(app.pin_) == L"取消收藏");
+        command(historyId);
+        CHECK(!IsWindowVisible(app.feature_) && app.visible_.front().id == 1);
+        command(favoritesId);
+        CHECK(app.visible_.front().id == 2 && app.current() == 2);
+        command(featureId);
+        CHECK(app.featuredCount_ == 0 && app.visible_.front().id == 1 && app.current() == 2);
+        CHECK(app.find(2)->pinned && app.store_.favoriteFile(2) == path && std::filesystem::exists(path));
+
+        // Exercise both sides of the icon-only breakpoint and the empty / multi-select states.
+        for (const int width : {665, 780, 812, 884, 980, 1142}) {
+            view(nullptr, width, 505, 120);
+            app.status(L"已复制。");
+            qa::checkBounds(window);
+            app.status(L"");
+        }
+        command(searchMenuId);
+        SetWindowTextW(app.search_, L"不会命中的测试搜索词");
+        view(nullptr, 665, 434);
+        CHECK(IsWindowVisible(app.emptyAction_) && !IsWindowVisible(app.feature_));
+        command(closeSearchId);
+        view(nullptr, 1142, 697);
+        command(historyId);
+        app.rebuildList(1);
+    }
+
     void favoriteHotkeyChecks() {
         const auto hotkey = [&](int id) { SendMessageW(window, WM_HOTKEY, id, 0); };
         const auto tree = app.tree_.window;
@@ -966,6 +1036,7 @@ struct AppTests {
         seed();
         CHECK(app.image_ && app.visible_.size() == 10);
         view(L"history");
+        sunnyBayChecks();
         CHECK(qa::nameOf(app.history_) == L"历史，当前视图");
         SendMessageW(app.favorites_, BM_CLICK, 0, 0);
         CHECK(app.visible_.size() == 7 && IsWindowVisible(app.tree_.window));

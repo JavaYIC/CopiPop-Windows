@@ -4,20 +4,25 @@
 
 namespace clipnest::brand {
 
-// Roles follow the Radix Slate/Indigo light scales. Adjusted interaction and
-// secondary text tones keep small Chinese labels readable on selected rows.
+// 晴湾: subtle cool surfaces keep the three native panes visually distinct.
+inline constexpr COLORREF bayRail = RGB(237, 244, 253);
+inline constexpr COLORREF bayWorkspace = RGB(243, 246, 251);
+inline constexpr COLORREF bayEdge = RGB(223, 230, 240);
+inline constexpr COLORREF bayRule = RGB(216, 227, 242);
+inline constexpr COLORREF bayGroup = RGB(217, 232, 255);
+inline constexpr COLORREF bayNavigation = RGB(41, 95, 198);
 inline constexpr COLORREF panel = RGB(255, 255, 255);
 inline constexpr COLORREF background = RGB(244, 247, 251);
 inline constexpr COLORREF tabTrack = RGB(228, 236, 249);
 inline constexpr COLORREF hoverSurface = RGB(237, 239, 243);
 inline constexpr COLORREF line = RGB(220, 223, 229);
 inline constexpr COLORREF outline = RGB(192, 198, 209);
-inline constexpr COLORREF ink = RGB(29, 41, 60);
-inline constexpr COLORREF muted = RGB(85, 100, 124);
-inline constexpr COLORREF accent = RGB(49, 91, 213);
+inline constexpr COLORREF ink = RGB(27, 40, 62);
+inline constexpr COLORREF muted = RGB(88, 106, 129);
+inline constexpr COLORREF accent = RGB(32, 95, 197);
 inline constexpr COLORREF accentHover = RGB(39, 78, 191);
-inline constexpr COLORREF selected = RGB(227, 236, 254);
-inline constexpr COLORREF selectedInk = RGB(31, 70, 161);
+inline constexpr COLORREF selected = RGB(229, 239, 255);
+inline constexpr COLORREF selectedInk = RGB(24, 79, 158);
 inline constexpr COLORREF selectedMuted = RGB(63, 87, 139);
 inline constexpr COLORREF gold = RGB(181, 112, 9);
 inline constexpr COLORREF apricot = RGB(255, 178, 105);

@@ -12,6 +12,30 @@ int main() {
                 L"| 键位 | 操作 |\r\n| :--- | ---: |\r\n| `Ctrl+F` | **查找** |";
     assert(sea::subtitle(note) == L"Ctrl+F · 查找");
     assert(sea::noteBadge(note).icon);
+    {
+        using sea::BadgeMark;
+        Clip app;
+        app.kind = Kind::Markdown;
+        app.title = L"Microsoft Edge地址栏搜索快捷键";
+        assert(sea::noteBadge(app).mark == BadgeMark::Edge);
+        app.title = L"Knowledge Base";
+        app.text = L"| Edge | CopiPop |";
+        assert(sea::noteBadge(app).mark == BadgeMark::Glyph);
+        app.text = L"# CopiPop 快捷键\n";
+        assert(sea::noteBadge(app).mark == BadgeMark::CopiPop);
+        app.text.clear();
+        app.title = L"WINDOWS 11 常用快捷键";
+        assert(sea::noteBadge(app).mark == BadgeMark::Windows);
+        app.title = L"轨迹球快捷键";
+        const auto mouse = sea::noteBadge(app);
+        app.title = L"墨奇码快捷键";
+        const auto language = sea::noteBadge(app);
+        app.title = L"Vial 快捷键";
+        const auto layers = sea::noteBadge(app);
+        assert(mouse.foreground != language.foreground && mouse.foreground != layers.foreground &&
+               language.foreground != layers.foreground);
+        assert(mouse.icon && language.icon && layers.icon);
+    }
     note.text = L"# 快捷键\n\n- 当前分组\n- 子分类";
     assert(sea::subtitle(note) == L"当前分组");
     note.text.clear();

@@ -6,10 +6,13 @@
 
 namespace clipnest::sea {
 
+enum class BadgeMark : unsigned char { Glyph, CopiPop, Edge, Windows };
+
 struct Badge {
     COLORREF background, foreground;
     const wchar_t* glyph;
     bool icon; // Segoe MDL2 Assets; otherwise use the regular text face.
+    BadgeMark mark = BadgeMark::Glyph;
 };
 
 inline Badge noteBadge(const Clip& clip) {
@@ -23,18 +26,32 @@ inline Badge noteBadge(const Clip& clip) {
     }
     CharLowerBuffW(label.data(), static_cast<DWORD>(label.size()));
     const auto has = [&](std::wstring_view s) { return label.find(s) != label.npos; };
+    // A Latin app name can touch Chinese text, but "knowledge" isn't Edge.
+    const auto app = [&](std::wstring_view name) {
+        const auto letter = [](wchar_t c) { return c >= L'a' && c <= L'z'; };
+        for (auto pos = label.find(name); pos != label.npos; pos = label.find(name, pos + 1)) {
+            const auto end = pos + name.size();
+            if ((!pos || !letter(label[pos - 1])) && (end == label.size() || !letter(label[end])))
+                return true;
+        }
+        return false;
+    };
     constexpr auto blue = RGB(228,238,255), ink = RGB(45,97,221);
     constexpr auto mint = RGB(221,244,238), teal = RGB(5,136,112);
     constexpr auto lilac = RGB(240,234,255), purple = RGB(116,72,221);
-    if (has(L"轨迹球") || has(L"鼠标")) return {blue, ink, L"\uE962", true};
-    if (has(L"输入法") || has(L"字根") || has(L"翻译"))
-        return {RGB(255,240,218), RGB(186,100,12), L"\uE8C1", true};
-    if (has(L"windows")) return {blue, ink, L"\uE737", true};
+    if (app(L"copipop")) return {RGB(235,242,248), RGB(22,54,91), L"P", false, BadgeMark::CopiPop};
+    if (app(L"edge")) return {RGB(231,244,251), RGB(8,126,189), L"\uE774", true, BadgeMark::Edge};
+    if (has(L"轨迹球") || has(L"鼠标")) return {RGB(249,239,232), RGB(173,101,66), L"\uE962", true};
+    if (has(L"墨奇码") || has(L"输入法") || has(L"字根") || has(L"翻译"))
+        return {RGB(240,237,252), RGB(86,81,161), L"\uE8C1", true};
+    if (app(L"windows")) return {blue, RGB(21,120,215), L"\uE737", true, BadgeMark::Windows};
     if (has(L"tourbox") || has(L"手柄")) return {lilac, purple, L"\uE7FC", true};
     if (has(L"premiere")) return {lilac, purple, L"Pr", false};
     if (has(L"after effects")) return {RGB(232,234,255), RGB(74,84,218), L"Ae", false};
-    if (has(L"切层")) return {mint, teal, L"\uE8CB", true};
-    if (has(L"快捷键") || has(L"键盘") || has(L"vial")) return {mint, teal, L"\uE765", true};
+    if (has(L"photoshop")) return {blue, RGB(17,115,167), L"Ps", false};
+    if (app(L"vscode") || app(L"vs code")) return {blue, RGB(17,108,190), L"<>", false};
+    if (app(L"vial") || has(L"切层")) return {mint, RGB(18,133,126), L"\uE8CB", true};
+    if (has(L"快捷键") || has(L"键盘")) return {mint, teal, L"\uE765", true};
     return {blue, ink, L"\uE8A5", true};
 }
 
