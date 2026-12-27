@@ -11,48 +11,66 @@ namespace clipnest::keys {
 // RichEdit owns the glyphs, selection, hit testing, wrapping and scroll offsets.
 // Only round the dedicated RTF highlight on the visible surface. No extra spaces
 // or inline objects are needed in the text the user can select or copy.
-constexpr DWORD keyFill = 0xf4f2f9;  // DIB RGB, color 9 in the RTF palette
+// DIB RGB values for colors 5, 7, 9, 12, and 14 in the RTF palette.
+constexpr DWORD stripe = 0xf9fbfe;
 constexpr DWORD paper = 0xffffff;
+constexpr DWORD mint = 0xe5f4f2, blue = 0xe7f2ff, lavender = 0xe9edff;
 constexpr DWORD rgbMask = 0xffffff;
+
+inline bool isPaper(DWORD pixel) {
+    const auto color = pixel & rgbMask;
+    return color == paper || color == stripe;
+}
+
+inline DWORD blend(DWORD bg, DWORD fg, double opacity) {
+    const auto channel = [&](unsigned shift) {
+        const int from = (bg >> shift) & 255, to = (fg >> shift) & 255;
+        return DWORD(from + (to - from) * opacity + .5) << shift;
+    };
+    return channel(16) | channel(8) | channel(0);
+}
 
 inline void roundHighlights(DWORD* pixels, int width, int height, int dpi) {
     const auto scale = [dpi](int dip) { return MulDiv(dip, dpi, 96); };
-    const int pad = scale(9), radius = scale(6), capHeight = scale(24), bleed = scale(2);
+    const int pad = scale(10), capHeight = scale(23), bleed = scale(2);
     // The highlighted run is opaque, even under antialiased glyphs. Match its
     // outside edges, not the shape of the text (which can be any Unicode).
-    std::vector<RECT> runs;
+    struct Highlight { RECT area; DWORD fill, background; };
+    std::vector<Highlight> runs;
     for (int y = 0; y < height; ++y) {
         const DWORD* row = pixels + y * width;
         for (int x = 0; x < width;) {
-            while (x < width && (row[x] & rgbMask) == paper) ++x;
+            while (x < width && isPaper(row[x])) ++x;
             const int left = x;
-            bool key = false;
-            while (x < width && (row[x] & rgbMask) != paper) {
-                key |= (row[x] & rgbMask) == keyFill;
+            DWORD fill = 0;
+            while (x < width && !isPaper(row[x])) {
+                const DWORD c = row[x] & rgbMask;
+                if (c == mint || c == blue || c == lavender) fill = c;
                 ++x;
             }
-            if (!key) continue;
+            if (!fill) continue;
             // ClearType may extend one pixel beyond a glyph's advance, e.g.
             // at the upper-right tip of V. That does not start a new label.
             const auto sameEdges = [&](const DWORD* line) {
-                return (line[left] & rgbMask) != paper && (line[x-1] & rgbMask) != paper &&
-                    (left <= bleed || (line[left-1-bleed] & rgbMask) == paper) &&
-                    (x + bleed >= width || (line[x+bleed] & rgbMask) == paper);
+                return !isPaper(line[left]) && !isPaper(line[x-1]) &&
+                    (left <= bleed || isPaper(line[left-1-bleed])) &&
+                    (x + bleed >= width || isPaper(line[x+bleed]));
             };
             if (y && sameEdges(row - width)) continue;
             int bottom = y + 1;
             while (bottom < height && sameEdges(pixels + bottom * width)) ++bottom;
-            if (bottom - y > 1) runs.push_back(RECT{left, y, x, bottom});
+            const auto bg = left ? row[left-1] & rgbMask : x < width ? row[x] & rgbMask : paper;
+            if (bottom - y > 1) runs.push_back({{left, y, x, bottom}, fill, bg});
         }
     }
-    for (const auto& run : runs) {
+    for (const auto& [run, fill, bg] : runs) {
         // Font fallback (arrows, minus, CJK) changes the native line metrics.
         // Centre the capsule on the ink rather than the original highlight.
         int first = run.bottom, last = run.top;
         for (int y = run.top; y < run.bottom; ++y) {
             const auto* row = pixels + y * width;
             for (int x = run.left; x < run.right; ++x) {
-                if ((row[x] & rgbMask) != keyFill) {
+                if ((row[x] & rgbMask) != fill) {
                     first = (std::min)(first, y);
                     last = y + 1;
                     break;
@@ -61,6 +79,7 @@ inline void roundHighlights(DWORD* pixels, int width, int height, int dpi) {
         }
         if (first >= last) continue;
         int h = (std::max)(capHeight, last - first + scale(5));
+        const int radius = h / 2;
         int top = (first + last - h) / 2;
         if (run.top == 0 && first < scale(4)) top = run.bottom - h;
         if (run.bottom == height && last > height - scale(4)) top = run.top;
@@ -72,19 +91,18 @@ inline void roundHighlights(DWORD* pixels, int width, int height, int dpi) {
             const int dy = (std::max)(0, radius - (std::min)(y-top, bottom-y-1));
             for (int x = (std::max)(0, left); x < (std::min)(right, width); ++x) {
                 const DWORD c = row[x] & rgbMask;
-                if (c != keyFill && c != paper) continue;
+                if (c != fill && c != bg) continue;
                 if (y < top || y >= bottom) {
                     if (x >= run.left && x < run.right && y >= run.top && y < run.bottom)
-                        row[x] = paper;
+                        row[x] = bg;
                     continue;
                 }
                 const int dx = (std::max)(0, radius - (std::min)(x-left, right-x-1));
                 if (dx && dy) {
                     const double distance = std::hypot(dx - .5, dy - .5);
                     const double alpha = std::clamp(radius + .5 - distance, 0., 1.);
-                    if (alpha == 0.) continue;
-                    row[x] = paper - (DWORD(11*alpha+.5) << 16) - (DWORD(13*alpha+.5) << 8) - DWORD(6*alpha+.5);
-                } else row[x] = keyFill;
+                    row[x] = blend(bg, fill, alpha);
+                } else row[x] = fill;
             }
         }
     }

@@ -19,6 +19,7 @@ inline bool isKeyHeader(std::wstring_view text) {
     }
     const std::wstring_view name(label, length);
     return name == L"快捷键" || name == L"快捷键或操作" || name == L"快捷键/操作" ||
+           name == L"搜索简写" || name == L"搜索快捷键" ||
            name == L"按键" || name == L"按键/模式" || name == L"模式/按键" ||
            name == L"模式或按键" || name == L"按键或模式" || name == L"键位" ||
            name == L"热键" || name == L"组合键" || name == L"笔画键" ||

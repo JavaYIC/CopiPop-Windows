@@ -19,10 +19,10 @@ struct Renderer {
     explicit Renderer(int width) : textWidth(width) {}
 
     std::string rtf = R"({\rtf1\ansi\deff0\uc1{\fonttbl{\f0 Microsoft YaHei UI;}{\f1 Consolas;}})"
-        R"({\colortbl;\red25\green42\blue66;\red46\green96\blue232;\red87\green107\blue135;\red227\green233\blue244;)"
-        R"(\red225\green232\blue243;\red244\green247\blue251;\red255\green255\blue255;\red238\green243\blue251;)"
-        R"(\red244\green242\blue249;\red96\green86\blue144;\red156\green165\blue191;\red235\green233\blue242;)"
-        R"(\red118\green119\blue146;\red49\green49\blue72;})"
+        R"({\colortbl;\red27\green40\blue62;\red32\green95\blue197;\red88\green106\blue129;\red227\green233\blue244;)"
+        R"(\red249\green251\blue254;\red240\green245\blue251;\red255\green255\blue255;\red238\green243\blue251;)"
+        R"(\red229\green244\blue242;\red36\green105\blue97;\red88\green106\blue129;)"
+        R"(\red231\green242\blue255;\red39\green93\blue150;\red233\green237\blue255;\red70\green89\blue158;})"
         R"(\pard\sa100\f0\fs23\cf1 )";
     struct List { bool numbered; unsigned next; };
     std::vector<List> lists;
@@ -36,9 +36,11 @@ struct Renderer {
     std::bitset<63> keyColumns;
     std::wstring cellText;
     size_t headerStart = 0;
+    size_t tableEnd = 0;
     size_t keyParagraph = 0;
     bool hasKeycaps = false;
     bool tableHeader = false;
+    bool striped = false;
     bool newParagraph = false;
 
     bool inKeys() const {
@@ -47,7 +49,7 @@ struct Renderer {
 
     int keyWidth() const {
         if (tableColumns != 2 || keyColumns.count() != 1) return textWidth / tableColumns;
-        return std::min(textWidth / 2, std::max(3030, MulDiv(textWidth, 39, 100)));
+        return std::min(textWidth / 2, std::max(2880, MulDiv(textWidth, 37, 100)));
     }
 
     // md4c may split a chord or a separator across several inline spans.
@@ -62,14 +64,16 @@ struct Renderer {
         });
         const int available = keyWidth() - 570 - separators * 540; // twips
         if (units * 105 > available) rtf.insert(keyParagraph, "\\sl425\\slmult0");
-        const auto size = units * 135 <= available ? "\\fs24" :
-                          units * 120 <= available ? "\\fs22" : "\\fs20";
+        const auto size = units * 110 <= available ? "\\fs20" : "\\fs19";
         keys::splitLabels(cellText, [&](std::wstring_view part, bool isKey) {
             if (isKey) {
                 hasKeycaps = true;
                 rtf += "{\\f1";
                 rtf += size;
-                rtf += "\\b\\cf10\\highlight9 ";
+                // Separate literal keys, chords, and in-app @ commands.
+                if (part.front() == L'@') rtf += "\\b\\cf15\\highlight14 ";
+                else if (part.find(L'+') != part.npos) rtf += "\\b\\cf13\\highlight12 ";
+                else rtf += "\\b\\cf10\\highlight9 ";
                 literal(part);
             } else {
                 // Widen existing spaces around a separator without inserting
@@ -106,25 +110,24 @@ struct Renderer {
     void tableRow() {
         const int width = std::max(textWidth, tableColumns);
         const bool shortcuts = keyColumns.any();
-        const int padding = std::min(shortcuts ? 220 : 165, width / tableColumns / 6);
-        // RichEdit substitutes a grey grid for missing borders. Match vertical
-        // edges to the cell background and give only the row separators a stroke.
-        auto edge = [this](const char* side, const char* color) {
+        const int padding = std::min(225, width / tableColumns / 6);
+        // RichEdit substitutes a grey grid for missing borders. Match each
+        // edge to its row so that stripes, not grid lines, guide the eye.
+        striped = !tableHeader && !striped;
+        const char* fill = tableHeader ? "6" : striped ? "5" : "7";
+        auto edge = [this, fill](const char* side) {
             rtf += side;
             rtf += "\\brdrs\\brdrw15\\brdrcf";
-            rtf += color;
+            rtf += fill;
         };
         rtf += "\\trowd\\trgaph" + std::to_string(padding) + "\\trleft0";
-        rtf += shortcuts ? "\\trrh545" : tableHeader ? "\\trrh595" : "\\trrh705";
+        rtf += tableHeader ? "\\trrh495" : "\\trrh555"; // 33 and 37 DIP minimums.
         for (int column = 1; column <= tableColumns; ++column) {
             rtf += "\\clvertalc";
-            const bool shade = tableHeader && !shortcuts;
-            edge("\\clbrdrt", shortcuts ? (tableHeader ? "7" : "12") : shade ? "6" : "5");
-            edge("\\clbrdrl", shade ? "6" : "7");
-            edge("\\clbrdrr", shade ? "6" : "7");
-            edge("\\clbrdrb", shortcuts ? "12" : shade ? "6" : "5");
-            if (shade) rtf += "\\clcbpat6";
-            // Reserve 202 logical pixels for keys when possible, capped at
+            for (auto side : {"\\clbrdrt", "\\clbrdrl", "\\clbrdrr", "\\clbrdrb"}) edge(side);
+            rtf += "\\clcbpat";
+            rtf += fill;
+            // Reserve 192 logical pixels for keys when possible, capped at
             // half the table. Non-shortcut tables keep their usual split.
             int end = MulDiv(width, column, tableColumns);
             if (tableColumns == 2 && column == 1) {
@@ -191,14 +194,13 @@ struct Renderer {
             const auto alignment = static_cast<MD_BLOCK_TD_DETAIL*>(detail)->align;
             rtf += "\\pard\\intbl\\li0\\ri0\\fi0\\sb30\\sa30";
             if (inKeys()) {
-                rtf += "\\li130";
+                rtf += "\\li150";
                 keyParagraph = rtf.size();
             }
             if (alignment == MD_ALIGN_RIGHT) rtf += "\\qr ";
             else if (alignment == MD_ALIGN_CENTER) rtf += "\\qc ";
             else rtf += "\\ql ";
-            if (type == MD_BLOCK_TH) rtf += "{\\b ";
-            else if (keyColumns.any()) rtf += "{\\fs24\\cf14 ";
+            rtf += type == MD_BLOCK_TH ? "{\\b\\fs18\\cf3 " : "{\\fs21\\cf1 ";
             break;
         }
         default: break;
@@ -213,20 +215,16 @@ struct Renderer {
         case MD_BLOCK_QUOTE: --quotes; break;
         case MD_BLOCK_TH:
             keyColumns.set(columnIndex, keys::isKeyHeader(cellText));
-            rtf += "}";
             [[fallthrough]];
         case MD_BLOCK_TD:
             if (inKeys()) keyCell();
-            if (type == MD_BLOCK_TD && keyColumns.any()) rtf += "}";
-            rtf += "\\cell "; ++columnIndex; break;
+            rtf += "}\\cell "; ++columnIndex; break;
         case MD_BLOCK_TR:
             if (tableHeader) {
                 auto labels = rtf.substr(headerStart);
                 rtf.resize(headerStart);
                 tableRow();
-                rtf += keyColumns.any() ? "\\cf13 " : "\\cf3 ";
                 rtf += labels;
-                rtf += "\\cf1 ";
             }
             rtf += "\\row ";
             break;
@@ -234,6 +232,7 @@ struct Renderer {
         case MD_BLOCK_TABLE:
             tableColumns = 0;
             rtf += "\\pard\\sa100\\ql ";
+            tableEnd = rtf.size();
             newParagraph = true;
             break;
         case MD_BLOCK_H:
@@ -291,8 +290,17 @@ HWND createMarkdownPreview(HWND parent, COLORREF background) {
     return view;
 }
 
-bool renderMarkdown(HWND preview, std::wstring_view source, std::wstring_view footer) {
-    if (!preview) return false;
+namespace {
+
+int availableWidth(HWND preview) {
+    RECT area{};
+    SendMessageW(preview, EM_GETRECT, 0, reinterpret_cast<LPARAM>(&area));
+    const auto dpi = GetDpiForWindow(preview);
+    const auto width = area.right - area.left;
+    return width > 0 && dpi ? MulDiv(width, 1440, static_cast<int>(dpi)) : 7200;
+}
+
+bool renderAtWidth(HWND preview, std::wstring_view source, std::wstring_view footer, int width, bool& hasTable) {
     MD_PARSER parser{};
     // Keep the original dialect explicit: newer releases added extensions to GITHUB.
     parser.flags = MD_FLAG_PERMISSIVEAUTOLINKS | MD_FLAG_TABLES | MD_FLAG_STRIKETHROUGH |
@@ -314,11 +322,7 @@ bool renderMarkdown(HWND preview, std::wstring_view source, std::wstring_view fo
         }
         return out.withinBudget() ? 0 : 1;
     };
-    RECT textArea{};
-    SendMessageW(preview, EM_GETRECT, 0, reinterpret_cast<LPARAM>(&textArea));
-    const auto dpi = GetDpiForWindow(preview);
-    const auto width = textArea.right - textArea.left;
-    Renderer out(width > 0 && dpi ? MulDiv(width, 1440, static_cast<int>(dpi)) : 7200);
+    Renderer out(width);
     constexpr size_t limit = 65536;
     auto length = std::min(source.size(), limit);
     if (length && IS_HIGH_SURROGATE(source[length - 1])) --length;
@@ -328,12 +332,19 @@ bool renderMarkdown(HWND preview, std::wstring_view source, std::wstring_view fo
         out.rtf += "\\li0\\fi0\\cf3\\fs20 ";
         out.literal(footer);
     }
+    // RichEdit insists on a final empty paragraph after a table. Reserve only
+    // one DIP for it, never for actual text or a footer following the table.
+    if (out.tableEnd == out.rtf.size()) out.rtf += "\\pard\\sa0\\sb0\\sl-15\\slmult0\\fs2 ";
     out.rtf += "}";
     if (!out.withinBudget()) return false;
+    hasTable = out.tableEnd != 0;
     std::string_view data(out.rtf);
     EDITSTREAM stream{reinterpret_cast<DWORD_PTR>(&data), 0, streamIn};
     const bool visible = (GetWindowLongW(preview, GWL_STYLE) & WS_VISIBLE) != 0;
     if (visible) SendMessageW(preview, WM_SETREDRAW, FALSE, 0);
+    // A stream alone can carry the previous table's tiny trailing paragraph
+    // into the next document, collapsing real text to one-pixel lines.
+    SetWindowTextW(preview, L"");
     SetWindowSubclass(preview, keys::paintKeycaps, 1, out.hasKeycaps);
     SendMessageW(preview, EM_STREAMIN, SF_RTF, reinterpret_cast<LPARAM>(&stream));
     SendMessageW(preview, EM_SETSEL, 0, 0);
@@ -341,6 +352,20 @@ bool renderMarkdown(HWND preview, std::wstring_view source, std::wstring_view fo
     if (visible) SendMessageW(preview, WM_SETREDRAW, TRUE, 0);
     InvalidateRect(preview, nullptr, TRUE);
     return stream.dwError == 0;
+}
+
+}  // namespace
+
+bool renderMarkdown(HWND preview, std::wstring_view source, std::wstring_view footer) {
+    if (!preview) return false;
+    const auto width = availableWidth(preview);
+    bool hasTable = false;
+    if (!renderAtWidth(preview, source, footer, width, hasTable)) return false;
+    if (!hasTable) return true;
+    // RichEdit adds/removes its scrollbar when the new document is streamed.
+    // Only fixed-width tables need a second layout when that changes the width.
+    const auto actual = availableWidth(preview);
+    return actual == width || renderAtWidth(preview, source, footer, actual, hasTable);
 }
 
 }  // namespace clipnest

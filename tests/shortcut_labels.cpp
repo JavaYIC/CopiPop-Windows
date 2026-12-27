@@ -25,9 +25,9 @@ static void check(View input, std::initializer_list<View> expected) {
 
 int main() {
     for (View name : {L"按键 / 模式", L"模式或按键", L"快捷键或操作", L"Windows 快捷键",
-                      L"快捷键", L"键位", L"笔画键", L" Keyboard SHORTCUTS "})
+                      L"快捷键", L"键位", L"笔画键", L"搜索简写", L"搜索快捷键", L" Keyboard SHORTCUTS "})
         assert(isKeyHeader(name));
-    for (View name : {L"", L"操作说明", L"快捷键说明", L"高频快捷键速记", L"Keyboard description"})
+    for (View name : {L"", L"操作说明", L"快捷键说明", L"搜索简写说明", L"高频快捷键速记", L"Keyboard description"})
         assert(!isKeyHeader(name));
     check(L"DPI + / DPI −", {L"DPI +", L"DPI −"});
     check(L"  SNP+ / SNP− ", {L"SNP+", L"SNP−"});
