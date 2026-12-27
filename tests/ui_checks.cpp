@@ -526,6 +526,44 @@ struct AppTests {
         CHECK(app.featuredCount_ == 0 && app.visible_.front().id == 1 && app.current() == 2);
         CHECK(app.find(2)->pinned && app.store_.favoriteFile(2) == path && std::filesystem::exists(path));
 
+        // Measure the blue pane across the centre of the owner-drawn button.
+        // The pane should shrink with the sidebar, but its hit target stays fixed.
+        const auto paneWidth = [&](bool folded) {
+            const auto toggle = app.toggleGroups_;
+            CHECK(app.folded_ == folded && app.current() == 2 && IsWindowVisible(toggle));
+            CHECK(!!IsWindowVisible(app.tree_.window) == !folded);
+            DRAWITEMSTRUCT item{};
+            item.CtlType = ODT_BUTTON;
+            item.CtlID = toggleGroupsId;
+            item.itemAction = ODA_DRAWENTIRE;
+            item.hwndItem = toggle;
+            const int side = app.u(32);
+            CHECK(GetClientRect(toggle, &item.rcItem) && item.rcItem.right == side && item.rcItem.bottom == side);
+            item.hDC = CreateCompatibleDC(nullptr);
+            const auto surface = CreateBitmap(side, side, 1, 32, nullptr);
+            CHECK(item.hDC && surface);
+            const auto prev = SelectObject(item.hDC, surface);
+            const auto painted = SendMessageW(window, WM_DRAWITEM, toggleGroupsId, reinterpret_cast<LPARAM>(&item));
+            int width = 0;
+            for (int x = 0; x < side; ++x) {
+                const auto rgb = GetPixel(item.hDC, x, side / 2);
+                if (rgb == RGB(83,136,217)) ++width;
+            }
+            SelectObject(item.hDC, prev);
+            DeleteObject(surface);
+            DeleteDC(item.hDC);
+            CHECK(painted && width > 0);
+            return width;
+        };
+        for (const int dpi : {96, 120, 144, 192}) {
+            view(nullptr, 884, 505, dpi);
+            const int wide = paneWidth(false);
+            SendMessageW(app.toggleGroups_, BM_CLICK, 0, 0);
+            CHECK(paneWidth(true) < wide);
+            SendMessageW(app.toggleGroups_, BM_CLICK, 0, 0);
+            CHECK(paneWidth(false) == wide);
+        }
+
         // Exercise both sides of the icon-only breakpoint and the empty / multi-select states.
         for (const int width : {665, 780, 812, 884, 980, 1142}) {
             view(nullptr, width, 505, 120);

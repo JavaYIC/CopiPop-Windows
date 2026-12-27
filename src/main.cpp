@@ -38,6 +38,7 @@
 #include <system_error>
 #include <thread>
 #include <utility>
+#include <vector>
 
 namespace clipnest {
 namespace {
@@ -185,6 +186,51 @@ void clipRounded(HDC dc, int x, int y, int width, int height, int diameter) {
         ExtSelectClipRgn(dc, mask, RGN_AND);
         DeleteObject(mask);
     }
+}
+
+// The two-tone sidebar mark uses a 24-unit canvas. Sample the fractional
+// corners before blitting so the narrow, collapsed pane stays crisp at 125%.
+void drawSidebarMark(HDC dc, int cx, int cy, int size, bool folded, COLORREF surface) {
+    constexpr auto border = RGB(80,113,156), pane = RGB(83,136,217);
+    const auto inside = [](float x, float y, float l, float t, float r, float b, float radius) {
+        const float dx = std::max({0.f, l + radius - x, x - (r - radius)});
+        const float dy = std::max({0.f, t + radius - y, y - (b - radius)});
+        return dx*dx + dy*dy <= radius*radius;
+    };
+    const auto colorAt = [&](float x, float y) {
+        if (!inside(x,y, 2.f,3.2f,22.f,20.8f,4.5f)) return surface;
+        if (!inside(x,y, 3.6f,4.8f,20.4f,19.2f,2.9f)) return border;
+        return inside(x,y, 5.3f,6.5f,folded ? 7.7f : 11.1f,17.5f,folded ? 1.2f : 1.25f)
+            ? pane : panel;
+    };
+
+    constexpr int samples = 4, count = samples * samples;
+    const float step = 24.f / static_cast<float>(size * samples);
+    std::vector<RGBQUAD> pixels(static_cast<size_t>(size) * size);
+    for (int y = 0; y < size; ++y) {
+        for (int x = 0; x < size; ++x) {
+            int red = 0, green = 0, blue = 0;
+            for (int j = 0; j < samples; ++j) {
+                for (int i = 0; i < samples; ++i) {
+                    const auto color = colorAt((static_cast<float>(x*samples + i) + .5f)*step,
+                                               (static_cast<float>(y*samples + j) + .5f)*step);
+                    red += GetRValue(color);
+                    green += GetGValue(color);
+                    blue += GetBValue(color);
+                }
+            }
+            const auto mean = [](int n) { return static_cast<BYTE>((n + count/2) / count); };
+            pixels[y * size + x] = {mean(blue), mean(green), mean(red), 0};
+        }
+    }
+    BITMAPINFO info{};
+    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth = size;
+    info.bmiHeader.biHeight = -size;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    SetDIBitsToDevice(dc, cx-size/2, cy-size/2, size, size, 0, 0, 0, size,
+                      pixels.data(), &info, DIB_RGB_COLORS);
 }
 
 constexpr UINT centered = DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX;
@@ -989,11 +1035,7 @@ bool App::drawItem(const DRAWITEMSTRUCT& item) {
                 drawText(dc, glyph_, tone, L"\uE713", RECT{cx-u(11),0,cx+u(11),r.bottom}, centered);
                 if (!slim_) drawText(dc, font_, tone, L"快捷键设置", RECT{u(42),0,r.right,r.bottom});
             } else {
-                const auto color = hover || pressed ? tabTrack : bayRail;
-                rounded(dc, RECT{mid-u(9),cy-u(8),mid+u(10),cy+u(9)}, u(6), color, tone);
-                fill(dc, RECT{mid-u(3),cy-u(7),mid-u(3)+(std::max)(1,u(1)),cy+u(8)}, tone);
-                drawText(dc, glyphSmall_, tone, slim_ ? L"\uE76C" : L"\uE76B",
-                    RECT{mid-u(3),cy-u(7),mid+u(10),cy+u(7)}, centered);
+                drawSidebarMark(dc, mid, cy, u(24), slim_, hover || pressed ? tabTrack : bayRail);
             }
         } else if (id == filterSummaryId) {
             fill(dc, r, panel);
