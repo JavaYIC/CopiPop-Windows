@@ -6,7 +6,11 @@
 #include <optional>
 #include <string_view>
 
+struct sqlite3;
+
 namespace clipnest {
+
+enum class FileRecovery { Ready, PreservedConflict, Unavailable };
 
 std::wstring noteFileName(std::wstring_view title, size_t directoryLength, unsigned occurrence);
 // Optional stamp is empty when the volume cannot provide reliable change metadata.
@@ -22,7 +26,8 @@ std::filesystem::path groupPath(const std::filesystem::path& root, const std::ws
 // Keep undo files until the matching SQLite transaction succeeds.
 class NoteChanges {
 public:
-    explicit NoteChanges(std::filesystem::path directory);
+    explicit NoteChanges(std::filesystem::path directory, sqlite3* database = nullptr);
+    static FileRecovery recover(sqlite3* database, const std::filesystem::path& directory);
     NoteChanges(const NoteChanges&) = delete;
     NoteChanges& operator=(const NoteChanges&) = delete;
     ~NoteChanges();
@@ -47,6 +52,11 @@ private:
     bool retire(const std::filesystem::path& path);
     std::filesystem::path directory_;
     std::vector<Change> changes_;
+    sqlite3* database_ = nullptr;
+    sqlite3* journal_ = nullptr;
+    bool prepare(Action action, const std::filesystem::path& path, const std::filesystem::path& backup,
+                 const std::filesystem::path& staged = {});
+    void finishJournal(bool resolved) noexcept;
 };
 
 } // namespace clipnest

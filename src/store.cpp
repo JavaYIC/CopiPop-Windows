@@ -346,6 +346,7 @@ bool Store::open() {
             "CREATE INDEX IF NOT EXISTS clips_copied ON clips(copied DESC,id DESC);"
             "CREATE TABLE IF NOT EXISTS shortcuts(slot INTEGER PRIMARY KEY CHECK(slot BETWEEN 1 AND 9),"
             "clip_id INTEGER NOT NULL REFERENCES clips(id) ON DELETE CASCADE);"
+            "CREATE TABLE IF NOT EXISTS favorite_fs_commit(id INTEGER PRIMARY KEY CHECK(id=1),token TEXT NOT NULL);"
             "CREATE TABLE IF NOT EXISTS favorite_notes(clip_id INTEGER PRIMARY KEY REFERENCES clips(id) ON DELETE CASCADE);"
             "CREATE TABLE IF NOT EXISTS favorite_pins(clip_id INTEGER PRIMARY KEY REFERENCES favorite_notes(clip_id) "
             "ON DELETE CASCADE);"
@@ -366,6 +367,7 @@ bool Store::open() {
                 const std::filesystem::path path(config.text(0));
                 if (path.is_absolute()) favorites_ = path;
             }
+            checkFileRecovery();
             return true;
         }
     }
@@ -617,7 +619,7 @@ bool Store::moveFavorites(const std::vector<uint64_t>& ids, const std::wstring& 
     if (dir.empty() || !std::filesystem::is_directory(dir, error)) return false;
     Transaction tx(db_);
     if (!tx) return false;
-    NoteChanges files(favorites_);
+    NoteChanges files(favorites_, db_);
     for (const auto id : ids) {
         const auto* it = find(id);
         if (!it || !it->pinned) return false;
@@ -653,7 +655,7 @@ bool Store::changeFavoritesFolder(const std::filesystem::path& path) {
     std::filesystem::create_directories(path, error);
     if (error || !plainDirectory(path)) return false;
     Transaction tx(db_);
-    NoteChanges files(path);
+    NoteChanges files(path, db_);
     for (const auto& group : groups_) if (groupPath(path, group, true).empty()) return false;
     if (!tx || !materializeNotes(files, true)) return false;
     Statement save(db_, "INSERT OR REPLACE INTO favorite_config VALUES(1,?)");
@@ -976,16 +978,23 @@ bool Store::ensureFavoritesFolder() {
     return !error && plainDirectory(favorites_);
 }
 
+bool Store::checkFileRecovery() {
+    const auto state = NoteChanges::recover(db_, favorites_);
+    recoveryPending_ = state == FileRecovery::Unavailable;
+    recoveryConflict_ |= state == FileRecovery::PreservedConflict;
+    return !recoveryPending_;
+}
+
 bool Store::syncFavorites(bool& changed, bool forceRead) {
     changed = false;
     if (forceRead) lastRead_.clear();
-    if (!db_ || !ensureFavoritesFolder()) return false;
+    if (!db_ || (recoveryPending_ && !checkFileRecovery()) || !ensureFavoritesFolder()) return false;
     bool ok = true;
     std::vector<std::wstring> groups;
     NoteStamps nextRead;
     {
         Transaction tx(db_);
-        NoteChanges files(favorites_);
+        NoteChanges files(favorites_, db_);
         if (!tx || !materializeNotes(files, false) ||
             !reconcileNotes(files, groups, changed, ok, nextRead) || !tx.commit()) {
             changed = false;
@@ -1062,7 +1071,7 @@ bool Store::save(Clip clip, const Payload& payload, bool deduplicate, uint64_t* 
             return true;
         }
     }
-    NoteChanges files(favorites_);
+    NoteChanges files(favorites_, db_);
     if (!insert(db_, clip, encoded)) return false;
     const auto id = sqlite3_last_insert_rowid(db_);
     if (!prune(db_, id) || (clip.pinned && !materializeNotes(files, false)) || !edit.commit()) return false;
@@ -1076,7 +1085,7 @@ bool Store::update(Clip clip) {
     if (!db_ || !normalize(clip)) return false;
     if (!clip.pinned && !favoriteFile(clip.id).empty()) clip.group.clear();
     Transaction edit(db_);
-    NoteChanges files(favorites_);
+    NoteChanges files(favorites_, db_);
     if (!edit || !updateNote(files, clip, nullptr)) return false;
     Statement row(db_, "UPDATE clips SET copied=?,kind=?,pinned=?,title=?,preview=?,source=?,group_name=?,tags=?,"
                        "keyword=? WHERE id=?");
@@ -1094,7 +1103,7 @@ bool Store::replace(Clip clip, Payload payload, bool preserveRich) {
     if (encoded.empty()) return false;
 
     Transaction edit(db_);
-    NoteChanges files(favorites_);
+    NoteChanges files(favorites_, db_);
     if (!edit || !updateNote(files, clip, &payload)) return false;
     if (!replaceRow(clip, encoded, preserveRich, true) || !edit.commit()) return false;
     files.commit();
@@ -1127,7 +1136,7 @@ bool Store::eraseMany(const std::vector<uint64_t>& ids) {
     if (unique.size() != ids.size() || unique.count(0)) return false;
     Transaction edit(db_);
     if (!edit) return false;
-    NoteChanges files(favorites_);
+    NoteChanges files(favorites_, db_);
     for (const auto id : ids) {
         Clip removed;
         removed.id = id;
@@ -1240,7 +1249,7 @@ bool Store::importLibrary(const std::filesystem::path& file) {
         Clip clip;
         if (!readLibraryClip(in, clip, payload) || !importClip(db_, clip, payload)) return false;
     }
-    NoteChanges files(favorites_);
+    NoteChanges files(favorites_, db_);
     if (in.peek() != std::char_traits<char>::eof() || !in.eof() || in.bad() || !prune(db_, 0) ||
         !materializeNotes(files, false) || !edit.commit()) return false;
     files.commit();

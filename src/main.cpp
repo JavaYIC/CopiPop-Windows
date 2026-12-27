@@ -619,6 +619,7 @@ void App::startMonitoring() {
     SetTimer(window_, updateCheckTimer, 1500, nullptr);
     watchNotes();
     syncNotes(true);
+    if (store_.recoveryConflict()) status(L"恢复时检测到外部修改，已保留冲突文件。请检查收藏目录中的 .copipop-*.tmp。", true);
     SetTimer(window_, notesTimer, 1000, nullptr);
 }
 
@@ -648,7 +649,8 @@ bool App::syncNotes(bool force) {
         else contentDirty_ = true;
     }
     if (!ok && (force || !retry) && !store_.pendingRemovals())
-        status(L"部分收藏文件无法同步，请检查文件夹、容量或 UTF-8 编码。", true);
+        status(store_.recoveryPending() ? L"收藏恢复尚未完成，已暂停文件同步。请检查目录是否可用。" :
+               L"部分收藏文件无法同步，请检查文件夹、容量或 UTF-8 编码。", true);
     if (force && store_.pendingRemovals()) status(L"正在确认收藏文件是否已删除。");
     return ok && !store_.pendingRemovals();
 }

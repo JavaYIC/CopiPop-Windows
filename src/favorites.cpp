@@ -228,7 +228,8 @@ bool readNote(const fs::path& path, std::wstring& body) {
     return MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), size, body.data(), n) == n;
 }
 
-NoteChanges::NoteChanges(fs::path directory) : directory_(std::move(directory)) {}
+NoteChanges::NoteChanges(fs::path directory, sqlite3* database)
+    : directory_(std::move(directory)), database_(database) {}
 
 // Unlike a scan stamp, the write time and file ID survive our own renames.
 // If another editor modified a newly written file, rollback must keep both
@@ -247,25 +248,34 @@ std::optional<NoteChanges::Revision> NoteChanges::revision(const fs::path& path)
 }
 
 NoteChanges::~NoteChanges() {
+    bool resolved = true;
     for (auto it = changes_.rbegin(); it != changes_.rend(); ++it) {
-        if (it->action != Action::Removed && (!it->written || revision(it->path) != it->written)) continue;
-        if (it->action == Action::Created) DeleteFileW(it->path.c_str());
-        else if (it->action == Action::Renamed) MoveFileExW(it->path.c_str(), it->backup.c_str(), 0);
-        else MoveFileExW(it->backup.c_str(), it->path.c_str(), it->action == Action::Removed ? 0 : MOVEFILE_REPLACE_EXISTING);
+        if (it->action != Action::Removed && (!it->written || revision(it->path) != it->written)) {
+            resolved = false;
+            continue;
+        }
+        if (it->action == Action::Created) resolved &= DeleteFileW(it->path.c_str()) != FALSE;
+        else if (it->action == Action::Renamed) resolved &= MoveFileExW(it->path.c_str(), it->backup.c_str(), 0) != FALSE;
+        else resolved &= MoveFileExW(it->backup.c_str(), it->path.c_str(),
+            it->action == Action::Removed ? 0 : MOVEFILE_REPLACE_EXISTING) != FALSE;
     }
+    finishJournal(resolved);
 }
 
 void NoteChanges::commit() {
+    bool resolved = true;
     for (const auto& change : changes_)
-        if (change.action == Action::Removed || change.action == Action::Replaced) DeleteFileW(change.backup.c_str());
+        if (change.action == Action::Removed || change.action == Action::Replaced)
+            resolved &= DeleteFileW(change.backup.c_str()) != FALSE;
     changes_.clear();
+    finishJournal(resolved);
 }
 
 bool NoteChanges::rename(const fs::path& from, const fs::path& to) {
     if (from == to) return true;
     const auto attrs = GetFileAttributesW(from.c_str());
     if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) return false;
-    if (!MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_WRITE_THROUGH)) return false;
+    if (!prepare(Action::Renamed, to, from) || !MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_WRITE_THROUGH)) return false;
     changes_.push_back({to, from, Action::Renamed, revision(to)});
     return true;
 }
@@ -280,6 +290,7 @@ bool NoteChanges::write(const fs::path& path, std::string_view bytes, bool repla
         written == bytes.size() && FlushFileBuffers(file);
     CloseHandle(file);
     const auto backup = replace ? temporary(path) : fs::path{};
+    if (ok) ok = prepare(replace ? Action::Replaced : Action::Created, path, backup, temp);
     if (ok) ok = replace ? !backup.empty() && ReplaceFileW(path.c_str(), temp.c_str(), backup.c_str(), 0, nullptr, nullptr)
                          : MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_WRITE_THROUGH) != FALSE;
     if (!ok) { DeleteFileW(temp.c_str()); return false; }
@@ -290,7 +301,8 @@ bool NoteChanges::write(const fs::path& path, std::string_view bytes, bool repla
 bool NoteChanges::retire(const fs::path& path) {
     if (!plainDirectory(directory_) || !plainDirectory(path.parent_path())) return false;
     auto backup = temporary(path);
-    if (backup.empty() || !MoveFileExW(path.c_str(), backup.c_str(), MOVEFILE_WRITE_THROUGH)) return false;
+    if (backup.empty() || !prepare(Action::Removed, path, backup) ||
+        !MoveFileExW(path.c_str(), backup.c_str(), MOVEFILE_WRITE_THROUGH)) return false;
     changes_.push_back({path, backup, Action::Removed, {}});
     return true;
 }

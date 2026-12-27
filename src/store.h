@@ -44,6 +44,8 @@ public:
     std::filesystem::path favoriteFile(uint64_t id) const;
     bool changeFavoritesFolder(const std::filesystem::path& path);
     bool syncFavorites(bool& changed, bool forceRead = false);
+    bool recoveryPending() const noexcept { return recoveryPending_; }
+    bool recoveryConflict() const noexcept { return recoveryConflict_; }
     bool pendingRemovals() const noexcept { return !missingSince_.empty(); }
     const std::vector<std::wstring>& groups() const noexcept { return groups_; }
     bool createGroup(const std::wstring& group);
@@ -67,6 +69,8 @@ public:
     uint64_t shortcut(unsigned slot) const;
 
 private:
+    bool recoveryPending_ = false, recoveryConflict_ = false;
+    bool checkFileRecovery();
     bool refresh();
     bool materializeNotes(NoteChanges& files, bool all);
     using NoteStamps = std::map<int64_t, std::wstring>;
