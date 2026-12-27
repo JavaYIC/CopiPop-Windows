@@ -366,7 +366,98 @@ static void groupRelocation(const fs::path& root) {
     CHECK(lookup(db, 1).group == L"B\\renamed\\nested" && readFile(db.favoriteFile(1)) == "keep");
 }
 
+static void recovery(const fs::path& root) {
+    Store db(root);
+    CHECK(db.open());
+    auto clip = note(L"工作", L"first");
+    clip.group = L"工作\\文档";
+    clip.tags = L"常用";
+    clip.copied = 1;
+    CHECK(db.add(clip, makeTextPayload(clip.text)));
+    CHECK(db.setFavoritePin(1, true) && db.saveShortcut(6, 1));
+    const auto path = db.favoriteFile(1);
+    auto removed = lookup(db, 1);
+    removed.pinned = false;
+    CHECK(db.update(removed) && !fs::exists(path));
+    auto entries = db.recoveryItems();
+    CHECK(entries.size() == 1 && entries[0].kind == RecoveryKind::Removed && !entries[0].hidden);
+    CHECK(!lookup(db, 1).pinned && db.shortcut(6) == 1);
+    writeFile(path, "other content");
+    CHECK(!db.recoverFavorites(entries) && readFile(path) == "other content");
+    fs::remove(path);
+    CHECK(db.recoverFavorites(entries) && db.favoriteFile(1) == path);
+    CHECK(db.favoritePins().count(1) && db.shortcut(6) == 1 && lookup(db, 1).tags == clip.tags);
+    CHECK(db.erase(1) && db.items().empty() && !db.shortcut(6));
+    entries = db.recoveryItems();
+    CHECK(entries.size() == 1 && entries[0].hidden);
+    CHECK(db.add(note(L"another", L"other", false), makeTextPayload(L"other")));
+    CHECK(db.saveShortcut(6, 2));
+    CHECK(db.recoverFavorites(entries) && lookup(db, 1).group == clip.group && db.favoritePins().count(1));
+    CHECK(db.shortcut(6) == 2 && readFile(path) == "first");
+    bool changed = false;
+    for (int i = 0; i < 5; ++i) {
+        writeFile(path, "edit" + std::to_string(i));
+        CHECK(db.syncFavorites(changed, true) && changed);
+    }
+    entries = db.recoveryItems();
+    CHECK(entries.size() == 3 && entries.front().kind == RecoveryKind::Version);
+    writeFile(path, "outside");
+    CHECK(!db.recoverFavorites({entries.front()}) && readFile(path) == "outside");
+    writeFile(path, "edit4");
+    CHECK(db.recoverFavorites({entries.front()}) && readFile(path) == "edit3");
+    CHECK(lookup(db, 1).text == L"edit3" && db.recoveryItems().size() == 3);
+    CHECK(db.recoverFavorites({db.recoveryItems().front()}) && readFile(path) == "edit4");
+    CHECK(db.saveShortcut(6, 1));
+    fs::rename(path, root / L"offline.md");
+    CHECK(db.syncFavorites(changed) && db.pendingRemovals());
+    Sleep(1550);
+    CHECK(db.syncFavorites(changed) && !lookup(db, 1).pinned);
+    writeFile(root / L"offline.md", "edited while out");
+    fs::rename(root / L"offline.md", path);
+    CHECK(db.syncFavorites(changed) && lookup(db, 1).text == L"edited while out");
+    CHECK(db.items().size() == 2 && db.favoritePins().count(1) && db.shortcut(6) == 1);
+    CHECK(db.syncFavorites(changed) && !changed);
+}
+
+static void bulkRecovery(const fs::path& root) {
+    bool changed = false;
+    const auto group = root / L"Favorites" / L"bulk";
+    {
+        Store db(root);
+        CHECK(db.open() && db.syncFavorites(changed) && db.createGroup(L"bulk"));
+        for (int i = 0; i < 301; ++i) writeFile(group / (std::to_wstring(i) + L".md"), std::to_string(i));
+        CHECK(db.syncFavorites(changed) && db.items().size() == 301);
+        auto history = note(L"history", L"ordinary", false);
+        for (int i = 0; i < 300; ++i) CHECK(db.add(history, makeTextPayload(history.text)));
+        CHECK(db.setFavoritePin(1, true) && db.saveShortcut(4, 1));
+        fs::rename(group, root / L"offline");
+        CHECK(db.syncFavorites(changed) && changed && db.heldCount() == 301);
+        CHECK(db.items().size() == 601 && lookup(db, 1).pinned);
+        CHECK(db.syncFavorites(changed) && !changed && db.heldCount() == 301);
+    }
+    Store db(root);
+    CHECK(db.open() && db.heldCount() == 301);
+    fs::rename(root / L"offline", group);
+    CHECK(db.syncFavorites(changed) && db.heldCount() == 0 && db.items().size() == 601);
+    fs::rename(group, root / L"offline");
+    CHECK(db.syncFavorites(changed) && db.heldCount() == 301);
+    auto held = db.recoveryItems();
+    CHECK(held.size() == 301 && held.front().kind == RecoveryKind::Missing);
+    CHECK(db.recoverFavorites({held.front()}) && fs::exists(db.favoriteFile(held.front().clip)));
+    CHECK(db.heldCount() == 300 && db.syncFavorites(changed));
+    CHECK(db.recoverFavorites(db.recoveryItems(), true));
+    CHECK(db.heldCount() == 0 && db.items().size() == 601 && db.recoveryItems().size() == 300);
+    for (uint64_t i = 1; i <= 601; ++i) CHECK(db.find(i));
+    CHECK(db.capture(note(L"new", L"different", false), makeTextPayload(L"different")));
+    for (uint64_t i = 1; i <= 301; ++i) CHECK(db.find(i));
+    CHECK(db.items().size() == 601);
+    CHECK(db.recoverFavorites({db.recoveryItems().back()}));
+    CHECK(db.shortcut(4) == 1 && db.favoritePins().count(1));
+}
+
 void storageTests(const fs::path& root) {
+    recovery(root / L"recovery");
+    bulkRecovery(root / L"mass");
     newestSource(root / L"sources");
     favoriteView(root / L"favorite-view");
     favoritePins(root / L"favorite-pins");

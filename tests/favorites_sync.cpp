@@ -100,8 +100,8 @@ int main() try {
     CHECK(restarted.changeFavoritesFolder(directory));
     CHECK(restarted.syncFavorites(changed) && !changed && pins(restarted) == 2);
 
-    // Even when ordinary history is full, deleting the last favorite must
-    // keep its last synchronized text available under the original ID.
+    // An unpinned favorite no longer consumes one of the 300 history slots.
+    // A different document reusing its name must receive a separate ID.
     Store full(root / L"full");
     CHECK(full.open());
     Clip old;
@@ -119,12 +119,12 @@ int main() try {
     auto last = full.favoriteFile(1);
     CHECK(fs::remove(last) && full.syncFavorites(changed) && full.pendingRemovals());
     Sleep(1650);
-    CHECK(full.syncFavorites(changed) && changed && pins(full) == 0 && full.items().size() == 300);
+    CHECK(full.syncFavorites(changed) && changed && pins(full) == 0 && full.items().size() == 301);
     CHECK(full.items().front().id == 1 && !fs::exists(last) && full.favoriteFile(1).empty());
     CHECK(full.readPayload(1, payload) == PayloadRead::Loaded && plainText(payload) == L"retain");
     CHECK(full.syncFavorites(changed) && !changed && !fs::exists(last));
     writeFile(last, "another");
-    CHECK(full.syncFavorites(changed) && changed && pins(full) == 1 && full.items().size() == 301);
+    CHECK(full.syncFavorites(changed) && changed && pins(full) == 1 && full.items().size() == 302);
     CHECK(full.syncFavorites(changed) && !changed && pins(full) == 1);
     Store tree(root / L"tree");
     CHECK(tree.open() && tree.syncFavorites(changed));

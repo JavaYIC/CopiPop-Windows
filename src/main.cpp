@@ -70,7 +70,7 @@ constexpr int openNotesId = 270, changeNotesId = 271, locateNoteId = 272, syncNo
 constexpr int createGroupId = 274, renameGroupId = 275, deleteGroupId = 276;
 constexpr int groupTreeId = 277, toggleGroupsId = 278, childGroupId = 279, addGroupId = 280;
 constexpr int queueHotkey = 2, pasteSlotHotkey = 10, saveSlotHotkey = 30;
-constexpr int settingsId = 287, featureId = 288;
+constexpr int settingsId = 287, featureId = 288, recoveryId = 289, undoFavoriteId = 290;
 enum class Page { Resume, History, Favorites };
 constexpr int searchId = 101, listId = 106;
 constexpr int emptyActionId = 283, filterSummaryId = 284, filtersId = 285, showFavoritesId = 286;
@@ -416,6 +416,7 @@ private:
     int groupTop_ = 0, footerTop_ = 0, toolbarBottom_ = 0, actionDivider_ = 0, actionsLeft_ = 0;
     bool compactActions_ = false;
     size_t pinnedCount_ = 0;
+    uint64_t lastUnpinned_ = 0;
     bool searching_ = false, slim_ = false;
     RECT scrollThumb_{};
     int thumbGrab_ = -1;
@@ -648,7 +649,11 @@ bool App::syncNotes(bool force) {
         if (IsWindowVisible(window_)) refreshLibrary();
         else contentDirty_ = true;
     }
-    if (!ok && (force || !retry) && !store_.pendingRemovals())
+    if ((force || changed) && store_.heldCount())
+        status(L"多个收藏文件缺失，已暂停移除。请打开「更多 → 收藏恢复」核对。", true);
+    else if (!ok && (force || !retry) && !store_.pendingRemovals() && !store_.syncProblem().empty())
+        status(store_.syncProblem(), true);
+    else if (!ok && (force || !retry) && !store_.pendingRemovals())
         status(store_.recoveryPending() ? L"收藏恢复尚未完成，已暂停文件同步。请检查目录是否可用。" :
                L"部分收藏文件无法同步，请检查文件夹、容量或 UTF-8 编码。", true);
     if (force && store_.pendingRemovals()) status(L"正在确认收藏文件是否已删除。");
@@ -2464,6 +2469,10 @@ void App::actions(HWND anchor, bool forSelection, bool tray, bool onlyFilters) {
             add(menu, openNotesId, L"打开收藏文件夹");
             add(menu, changeNotesId, L"更换收藏文件夹…");
             add(menu, syncNotesId, L"重新同步收藏文件");
+            const auto held = store_.heldCount();
+            const auto recoveryCaption = held ? L"收藏恢复…（" + std::to_wstring(held) + L" 条待确认）" :
+                std::wstring(L"收藏恢复…（回收站与历史版本）");
+            add(menu, recoveryId, recoveryCaption.c_str());
             add(menu, exportId, L"备份收藏和分组");
             add(menu, importId, L"导入素材备份");
             add(menu, helpId, L"快捷键与使用方式");
@@ -2656,8 +2665,12 @@ void App::doCommand(int command) {
         auto update = *entry;
         update.pinned = !update.pinned;
         const bool ok = store_.update(update);
-        if (ok) rebuildList(update.id);
-        report(ok, update.pinned ? L"已收藏。" : L"已取消收藏。", L"无法修改收藏。");
+        if (ok) {
+            lastUnpinned_ = update.pinned ? 0 : update.id;
+            rebuildList(update.id);
+            focusList();
+        }
+        report(ok, update.pinned ? L"已收藏。" : L"已取消收藏，保留 30 天。Ctrl+Z 撤销。", L"无法修改收藏。");
         break;
     }
     case eraseId: {
@@ -2669,8 +2682,9 @@ void App::doCommand(int command) {
             return clip && clip->pinned;
         });
         auto question = L"删除选中的 " + std::to_wstring(ids.size()) + L" 条记录？";
-        if (pins) question += L"\n将同时移除 " + std::to_wstring(pins) + L" 个收藏文件。";
-        question += L"\n相关快捷槽位将清空，此操作无法撤销。";
+        if (pins) question += L"\n将移除 " + std::to_wstring(pins) + L" 个收藏文件，收藏可在「更多 → 收藏恢复」恢复 30 天。";
+        if (ids.size() > static_cast<size_t>(pins)) question += L"\n普通历史删除后无法恢复。";
+        question += L"\n相关快捷槽位将清空。";
         const auto answer = MessageBoxW(window_, question.c_str(),
             L"删除记录", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
         busy_ = false;
@@ -2680,6 +2694,37 @@ void App::doCommand(int command) {
             rebuildList();
             report(ok, L"已删除所选条目。", L"删除未完成，请检查收藏文件是否被修改或占用。");
         }
+        break;
+    }
+    case undoFavoriteId:
+    case recoveryId: {
+        const bool undo = command == undoFavoriteId;
+        syncNotes(true);
+        std::vector<RecoveryItem> chosen;
+        bool confirmMissing = false;
+        const auto entries = store_.recoveryItems();
+        if (undo) {
+            for (const auto& item : entries)
+                if (item.kind == RecoveryKind::Removed && item.clip == lastUnpinned_ && !item.hidden)
+                    chosen.push_back(item);
+        } else {
+            busy_ = true;
+            const bool accepted = chooseRecovery(window_, entries, chosen, confirmMissing);
+            busy_ = false;
+            if (!accepted) break;
+        }
+        if (chosen.empty()) break;
+        // Explorer can change the folder while this dialog is open.
+        syncNotes(true);
+        if (!store_.recoverFavorites(chosen, confirmMissing)) {
+            status(L"未恢复，请检查同名文件、外部修改或目录权限。现有内容已保留。", true);
+            break;
+        }
+        lastUnpinned_ = 0;
+        syncNotes(true);
+        rebuildCollections();
+        rebuildList(chosen.front().clip);
+        status(confirmMissing ? L"所选收藏已转入回收站，保留 30 天。" : L"已恢复所选内容。");
         break;
     }
     case openNotesId:
@@ -2712,7 +2757,7 @@ void App::doCommand(int command) {
     }
     case syncNotesId:
         if (syncNotes(true)) {
-            status(L"已同步收藏文件。");
+            if (!store_.heldCount()) status(L"已同步收藏文件。");
         }
         break;
     case exportId:
@@ -2930,6 +2975,10 @@ bool App::handleInput(const MSG& message) {
     if (key == VK_RETURN && focus && IsChild(window_, focus) && IsWindowEnabled(focus) &&
         (SendMessageW(focus, WM_GETDLGCODE, 0, 0) & DLGC_BUTTON)) {
         SendMessageW(focus, BM_CLICK, 0, 0);
+        return true;
+    }
+    if (focus == list_ && control && key == 'Z' && lastUnpinned_) {
+        doCommand(undoFavoriteId);
         return true;
     }
     if (focus == list_ && (key == VK_DELETE || (control && key == 'C'))) {

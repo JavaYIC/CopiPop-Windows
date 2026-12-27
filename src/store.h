@@ -23,6 +23,17 @@ struct FavoriteView {
     int preview = 0; // First visible line of the text or Markdown preview.
 };
 
+enum class RecoveryKind { Missing, Removed, Version };
+
+struct RecoveryItem {
+    RecoveryKind kind;
+    uint64_t clip;
+    int64_t version, when;
+    std::wstring label;
+    bool hidden = false;
+    std::wstring excerpt;
+};
+
 class Store {
 public:
     explicit Store(std::filesystem::path folder);
@@ -46,6 +57,10 @@ public:
     bool syncFavorites(bool& changed, bool forceRead = false);
     bool recoveryPending() const noexcept { return recoveryPending_; }
     bool recoveryConflict() const noexcept { return recoveryConflict_; }
+    std::vector<RecoveryItem> recoveryItems() const;
+    bool recoverFavorites(const std::vector<RecoveryItem>& items, bool confirmMissing = false);
+    size_t heldCount() const;
+    const std::wstring& syncProblem() const noexcept { return syncProblem_; }
     bool pendingRemovals() const noexcept { return !missingSince_.empty(); }
     const std::vector<std::wstring>& groups() const noexcept { return groups_; }
     bool createGroup(const std::wstring& group);
@@ -69,6 +84,17 @@ public:
     uint64_t shortcut(unsigned slot) const;
 
 private:
+    std::wstring syncProblem_;
+    bool setupRecovery();
+    bool expireRecovery();
+    bool archiveFavorite(uint64_t id, bool erase);
+    bool detachFavorite(uint64_t id, bool erase);
+    bool restoreFavorite(NoteChanges& files, uint64_t id, const std::filesystem::path& existing = {});
+    bool reconnectFavorite(NoteChanges& files, const std::filesystem::path& path,
+                           const std::wstring& key, bool& found);
+    bool readRestoredText(uint64_t id, const std::filesystem::path& path);
+    bool saveVersion(uint64_t id);
+    bool restoreVersion(NoteChanges& files, uint64_t id, int64_t version);
     bool recoveryPending_ = false, recoveryConflict_ = false;
     bool checkFileRecovery();
     bool refresh();

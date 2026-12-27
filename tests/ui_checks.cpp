@@ -420,8 +420,24 @@ struct AppTests {
         command(pinId);
         CHECK(!app.find(5)->pinned && app.store_.favoriteFile(5).empty());
         app.status(L"");
+        CHECK(app.store_.items().front().id == 5);
+        qa::exerciseDialog(window, [&] { command(recoveryId); }, [&](HWND form) {
+            CHECK(SendDlgItemMessageW(form, 331, CB_GETCURSEL, 0, 0) == static_cast<int>(RecoveryKind::Removed));
+            CHECK(SendDlgItemMessageW(form, 333, LB_GETCOUNT, 0, 0) == 1);
+            CHECK(!IsWindowVisible(GetDlgItem(form, 335)));
+            SendDlgItemMessageW(form, IDOK, BM_CLICK, 0, 0);
+        });
+        CHECK(app.find(5)->pinned && std::filesystem::exists(app.store_.favoriteFile(5)));
+        app.rebuildList(5);
+        command(pinId);
+        CHECK(key('Z', true) && app.find(5)->pinned);
+        command(pinId);
+        CHECK(!app.find(5)->pinned);
+        app.status(L"");
         app.rebuildList(3);
-        SendMessageW(app.list_, LB_SETSEL, TRUE, 3);
+        const auto fourth = std::find_if(app.visible_.begin(), app.visible_.end(), [](const auto& r){ return r.id == 4; });
+        CHECK(fourth != app.visible_.end());
+        SendMessageW(app.list_, LB_SETSEL, TRUE, fourth - app.visible_.begin());
         app.preview();
         CHECK(app.multiple_ && app.selectedIds().size() == 2);
         view(L"multiple");

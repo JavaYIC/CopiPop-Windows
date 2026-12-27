@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <memory>
+#include <ctime>
 
 namespace clipnest {
 
@@ -693,6 +694,120 @@ bool editGroup(HWND owner, std::wstring& name, const std::wstring& parent) {
     GroupEdit form{name, parent};
     return DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(301), owner,
                            groupProc, reinterpret_cast<LPARAM>(&form)) == IDOK;
+}
+
+namespace {
+struct RecoveryForm {
+    const std::vector<RecoveryItem>& all;
+    std::vector<RecoveryItem>& chosen;
+    bool& confirm;
+};
+
+void showRecoveryPage(HWND window, const RecoveryForm& form) {
+    const auto page = static_cast<RecoveryKind>(SendDlgItemMessageW(window, 331, CB_GETCURSEL, 0, 0));
+    const auto list = GetDlgItem(window, 333);
+    SendMessageW(list, WM_SETREDRAW, FALSE, 0);
+    SendMessageW(list, LB_RESETCONTENT, 0, 0);
+    HDC dc = GetDC(list);
+    auto old = SelectObject(dc, reinterpret_cast<HFONT>(SendMessageW(list, WM_GETFONT, 0, 0)));
+    LONG widest = 0;
+    for (size_t i = 0; i < form.all.size(); ++i) {
+        const auto& entry = form.all[i];
+        if (entry.kind != page) continue;
+        const auto when = static_cast<time_t>(entry.when);
+        tm local{};
+        wchar_t time[32]{};
+        if (when > 0 && when <= 32535215999LL && !localtime_s(&local, &when))
+            std::wcsftime(time, std::size(time), L"%m-%d %H:%M:%S", &local);
+        auto value = std::wstring(time) + L"    " + entry.label;
+        if (entry.kind == RecoveryKind::Removed) value += entry.hidden ? L"    已删除" : L"    已取消收藏";
+        if (!entry.excerpt.empty()) value += L"    " + entry.excerpt;
+        for (auto& ch : value) if (ch < 32) ch = L' ';
+        const auto row = SendMessageW(list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(value.c_str()));
+        if (row >= 0) SendMessageW(list, LB_SETITEMDATA, row, i);
+        SIZE size{};
+        if (GetTextExtentPoint32W(dc, value.c_str(), static_cast<int>(value.size()), &size))
+            widest = (std::max)(size.cx, widest);
+    }
+    SelectObject(dc, old);
+    ReleaseDC(list, dc);
+    SendMessageW(list, LB_SETHORIZONTALEXTENT, widest + 20, 0);
+    const auto count = SendMessageW(list, LB_GETCOUNT, 0, 0);
+    if (count > 0) SendMessageW(list, LB_SETSEL, TRUE, 0);
+    SendMessageW(list, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(list, nullptr, TRUE);
+    EnableWindow(GetDlgItem(window, IDOK), count > 0);
+    EnableWindow(GetDlgItem(window, 335), count > 0);
+    ShowWindow(GetDlgItem(window, 335), page == RecoveryKind::Missing ? SW_SHOWNA : SW_HIDE);
+    SetDlgItemTextW(window, 332, (std::to_wstring(count) + L" 条   ·   按 Ctrl 或 Shift 多选").c_str());
+    SetDlgItemTextW(window, IDOK, page == RecoveryKind::Missing ? L"补回文件" :
+        page == RecoveryKind::Version ? L"恢复正文" : L"恢复所选");
+    SetDlgItemTextW(window, 334, page == RecoveryKind::Missing ?
+        L"这些文件同时消失，收藏仍受保护。可补回文件，或确认移除并转入回收站。若目录正在同步，请先等待。" :
+        page == RecoveryKind::Version ? L"选中一条恢复正文。每条保留最近 3 版，最长 30 天，总计最多 64 MiB。恢复前会保存当前版本。" :
+        L"保留 30 天。恢复原分组、置顶及仍空闲的快捷槽位。原文件名已被占用时不会覆盖。");
+}
+
+INT_PTR CALLBACK recoveryProc(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_INITDIALOG) {
+        SetWindowLongPtrW(window, DWLP_USER, lp);
+        auto& form = *reinterpret_cast<RecoveryForm*>(lp);
+        for (auto caption : {L"待确认", L"收藏回收站", L"正文历史版本"})
+            SendDlgItemMessageW(window, 331, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(caption));
+        ui::accessibleName(GetDlgItem(window, 331), L"恢复类型");
+        ui::accessibleName(GetDlgItem(window, 333), L"可恢复的收藏");
+        const auto first = form.all.empty() ? RecoveryKind::Removed : form.all.front().kind;
+        SendDlgItemMessageW(window, 331, CB_SETCURSEL, static_cast<WPARAM>(first), 0);
+        showRecoveryPage(window, form);
+        return TRUE;
+    }
+    const auto state = reinterpret_cast<RecoveryForm*>(GetWindowLongPtrW(window, DWLP_USER));
+    if (!state) return FALSE;
+    if (msg == WM_DRAWITEM) {
+        drawButton(*reinterpret_cast<DRAWITEMSTRUCT*>(lp),
+            reinterpret_cast<HFONT>(SendMessageW(window, WM_GETFONT, 0, 0)), static_cast<int>(GetDpiForWindow(window)));
+        return TRUE;
+    }
+    if (msg == WM_CTLCOLORDLG || msg == WM_CTLCOLORSTATIC) {
+        SetTextColor(reinterpret_cast<HDC>(wp), brand::muted);
+        SetBkColor(reinterpret_cast<HDC>(wp), brand::panel);
+        return reinterpret_cast<INT_PTR>(GetStockObject(WHITE_BRUSH));
+    }
+    if (msg != WM_COMMAND) return FALSE;
+    const auto id = LOWORD(wp);
+    if (id == IDCANCEL) { EndDialog(window, IDCANCEL); return TRUE; }
+    if (id == 331 && HIWORD(wp) == CBN_SELCHANGE) { showRecoveryPage(window, *state); return TRUE; }
+    if (id != IDOK && id != 335) return FALSE;
+    state->chosen.clear();
+    const auto list = GetDlgItem(window, 333);
+    const auto count = SendMessageW(list, LB_GETCOUNT, 0, 0);
+    for (int i = 0; i < count; ++i) {
+        if (SendMessageW(list, LB_GETSEL, i, 0) <= 0) continue;
+        const auto index = static_cast<size_t>(SendMessageW(list, LB_GETITEMDATA, i, 0));
+        if (index < state->all.size()) state->chosen.push_back(state->all[index]);
+    }
+    if (state->chosen.empty()) return TRUE;
+    const auto kind = state->chosen.front().kind;
+    if (kind == RecoveryKind::Version && state->chosen.size() != 1) {
+        SetDlgItemTextW(window, 334, L"请只选中一个历史版本。");
+        return TRUE;
+    }
+    state->confirm = id == 335;
+    if (state->confirm && kind != RecoveryKind::Missing) return TRUE;
+    if ((state->confirm || kind == RecoveryKind::Version) &&
+        MessageBoxW(window, state->confirm ? L"确认将所选缺失文件对应的收藏转入回收站？" :
+            L"用所选版本恢复正文？当前正文将保留在历史版本中。",
+            L"收藏恢复", MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION) != IDYES) return TRUE;
+    EndDialog(window, IDOK);
+    return TRUE;
+}
+} // namespace
+
+bool chooseRecovery(HWND owner, const std::vector<RecoveryItem>& items,
+                    std::vector<RecoveryItem>& selected, bool& confirmMissing) {
+    RecoveryForm form{items, selected, confirmMissing};
+    return DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(330), owner,
+                           recoveryProc, reinterpret_cast<LPARAM>(&form)) == IDOK;
 }
 
 bool recycleGroup(HWND owner, const std::filesystem::path& path) {
