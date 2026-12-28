@@ -358,6 +358,34 @@ struct AppTests {
         CHECK(app.privacy_.labels().size()==1);
         command(clearTemporaryId);
         CHECK(app.privacy_.labels().empty() && app.store_.items().size()==81 && app.visible_.size()==81);
+        // Existing notes are masked for display, never rewritten by the detector.
+        for (size_t prefix : {0u, 520u, 18500u}) {
+            Clip existing;
+            existing.kind = Kind::Text;
+            existing.title = L"old note";
+            const auto body = std::wstring(prefix,L'x') + L"验证码 4321";
+            existing.text = body.substr(0,16384);
+            uint64_t stored = 0;
+            CHECK(app.store_.add(existing,makeTextPayload(body),&stored));
+            app.rebuildList(stored);
+            waitForContent();
+            CHECK(app.previewTitle_ == L"敏感内容" && app.lastPreview_.find(L"4321")==std::wstring::npos);
+            CHECK(controlText(app.body_).find(L"4321")==std::wstring::npos);
+            Payload original;
+            CHECK(app.store_.load(stored,original) && plainText(original)==body);
+        }
+        auto revealed = app.policy_;
+        revealed.hide = false;
+        CHECK(app.applyPolicy(revealed));
+        app.refreshPrivacy();
+        waitForContent();
+        CHECK(app.lastPreview_.find(L"4321")!=std::wstring::npos);
+        CHECK(app.applyPolicy(PrivacyPolicy{}));
+        app.refreshPrivacy();
+        waitForContent();
+        CHECK(app.lastPreview_.find(L"4321")==std::wstring::npos);
+        CHECK(!DatabaseEncryption::inspect(app.store_.folder()/L"not-a-database"));
+        CHECK(!DatabaseEncryption::inspect(app.store_.folder()));
     }
 
     void liveFolderChecks() {

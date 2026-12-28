@@ -370,6 +370,7 @@ private:
     void refreshPrivacy();
     uint64_t newestClip() const;
     const Clip* display(uint64_t id) const;
+    const Clip* maskClip(const Clip& saved);
     void captureFailed(ClipboardMonitor::Failure reason);
     void collectHistory(bool drain = false);
     void doCommand(int command);
@@ -1616,6 +1617,20 @@ uint64_t App::newestClip() const {
     return saved.empty() ? 0 : saved.front().id;
 }
 
+const Clip* App::maskClip(const Clip& saved) {
+    auto& label = masked_[saved.id];
+    label.id = saved.id;
+    label.revision = saved.revision;
+    label.kind = saved.kind == Kind::Image ? Kind::Text : saved.kind;
+    label.source = saved.source;
+    label.pinned = saved.pinned;
+    label.copied = saved.copied;
+    label.group = saved.group;
+    label.title = L"敏感内容";
+    label.text = L"预览已隐藏，可在隐私设置中更改。";
+    return &label;
+}
+
 const Clip* App::display(uint64_t id) const {
     const auto masked = masked_.find(id);
     return masked == masked_.end() ? find(id) : &masked->second;
@@ -1905,20 +1920,17 @@ void App::rebuildList(uint64_t focus) {
     typeCounts_.fill(0);
     temporary_ = privacy_.labels();
     typeCounts_[0] = store_.items().size() + temporary_.size();
-    if (maskRevision_ != store_.revision()) {
-        masked_.clear();
-        if (policy_.hide) for (const auto& saved : store_.items()) {
-            if (!sensitiveText(saved.title) && !sensitiveText(saved.text)) continue;
-            auto& label = masked_[saved.id];
-            label.id = saved.id;
-            label.revision = saved.revision;
-            label.kind = saved.kind == Kind::Image ? Kind::Text : saved.kind;
-            label.source = saved.source;
-            label.pinned = saved.pinned;
-            label.copied = saved.copied;
-            label.group = saved.group;
-            label.title = L"敏感内容";
-            label.text = L"预览已隐藏，可在隐私设置中更改。";
+    if (policy_.hide && maskRevision_ != store_.revision()) {
+        // Store preserves the revision of unchanged rows. Only recheck new or edited summaries.
+        for (auto it = masked_.begin(); it != masked_.end();) {
+            const auto* saved = store_.find(it->first);
+            if (!saved || saved->revision != it->second.revision) it = masked_.erase(it);
+            else ++it;
+        }
+        for (const auto& saved : store_.items()) {
+            if (saved.revision <= maskRevision_) continue;
+            if (sensitiveText(saved.title) || sensitiveText(saved.text) ||
+                sensitiveText(saved.tags) || sensitiveText(saved.keyword)) maskClip(saved);
         }
         maskRevision_ = store_.revision();
     }
@@ -2119,6 +2131,8 @@ void App::revealMatch() {
 void App::preview() {
     const Clip* clip = display(current());
     const bool temporary = clip && PrivacySession::temporary(clip->id);
+    if (PrivacySession::temporary(lastPreviewId_) && (!clip || clip->id != lastPreviewId_))
+        clearPrivatePreview();
     const auto ids = selectedIds();
     const bool have = clip != nullptr;
     multiple_ = ids.size() > 1;
@@ -2180,6 +2194,14 @@ void App::preview() {
     if (detail && !multiple_ && !detail->abbreviated && detail->kind != Kind::Image)
         textPreview_.prepare(window_, textReadyMessage, store_, *detail, possibleTail_, searchIndex_.terms());
     else textPreview_.clear();
+    // Old entries may only reveal a credential beyond the 384-character list prefix.
+    if (policy_.hide && clip && !multiple_ && !temporary && !masked_.count(clip->id) &&
+        ((detail != clip && sensitiveText(detail->text)) || textPreview_.sensitive())) {
+        detail = clip = maskClip(*clip);
+        clearPrivatePreview();
+        selectedPreview_ = {};
+        possibleTail_ = false;
+    }
     const auto page = detail ? textPreview_.visible(*detail) : std::wstring_view{};
     const auto& pages = textPreview_.pages();
     const bool highlight = !pages.hits().empty();
@@ -2455,6 +2477,8 @@ bool App::applyPolicy(const PrivacyPolicy& next) {
     if (privacy_.expire()) cancelPaste();
     clearPrivatePreview();
     masked_.clear();
+    searchIndex_.begin(L"",store_.revision());
+    rowDate_.clear();
     maskRevision_ = 0;
     nextRetentionCheck_ = 0;
     updateOpenKeyLabels(true);
@@ -2911,12 +2935,13 @@ void App::actions(HWND anchor, bool forSelection, bool tray, bool onlyFilters) {
         add(menu, pasteId, L"粘贴\tEnter", !ids.empty());
         add(menu, plainId, L"以纯文本粘贴\tCtrl+Enter", !ids.empty());
         add(menu, copyId, L"复制到系统剪贴板\tCtrl+C", ids.size() == 1);
-        add(menu, editId, L"编辑剪贴\tCtrl+E", ids.size() == 1);
         const auto* entry = find(current());
-        if (ids.size() == 1 && entry && entry->kind != Kind::Files && entry->kind != Kind::Image &&
+        const bool editable = ids.size() == 1 && entry && !PrivacySession::temporary(entry->id);
+        add(menu, editId, L"编辑剪贴\tCtrl+E", editable);
+        if (editable && entry->kind != Kind::Files && entry->kind != Kind::Image &&
                 entry->kind != Kind::Markdown)
             add(menu, editMarkdownId, entry->kind == Kind::RichText ? L"从纯文本新建 Markdown 副本" : L"用 Markdown 编辑");
-        add(menu, pinId, entry && entry->pinned ? L"取消收藏并移除收藏文件" : L"收藏", ids.size() == 1);
+        add(menu, pinId, entry && entry->pinned ? L"取消收藏并移除收藏文件" : L"收藏", editable);
         if (entry && entry->pinned && ids.size() == 1) {
             if (favoritesOnly_) add(menu, featureId, featured_.count(entry->id) ? L"取消置顶" : L"置顶");
             add(menu, locateNoteId, L"在文件夹中显示 Markdown 文件");
@@ -2944,7 +2969,7 @@ void App::actions(HWND anchor, bool forSelection, bool tray, bool onlyFilters) {
                     if (ch == L'&') label += ch;
                     label += ch;
                 }
-                add(slots, bindId + slot, label.c_str(), ids.size() == 1);
+                add(slots, bindId + slot, label.c_str(), editable);
             }
             AppendMenuW(slots, MF_SEPARATOR, 0, nullptr);
             for (UINT slot = 1; slot <= 9; ++slot) {

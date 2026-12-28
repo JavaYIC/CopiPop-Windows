@@ -121,6 +121,7 @@ class TextPreview {
     struct Result {
         Body body;
         TextPages pages;
+        bool sensitive = false;
     };
     LatestJob<Result> reader_;
     uint64_t id_ = 0, revision_ = 0;
@@ -143,6 +144,7 @@ public:
                  const std::vector<std::wstring>& terms) {
         if (id_ == clip.id && revision_ == clip.revision && terms_ == terms) return;
         Body cached = id_ == clip.id && revision_ == clip.revision ? result_.body : nullptr;
+        const bool cachedSensitive = cached && result_.sensitive;
         clear();
         id_ = clip.id;
         revision_ = clip.revision;
@@ -154,7 +156,7 @@ public:
             result_.pages.build(*result_.body, terms, [] { return false; });
             return;
         }
-        pending_ = reader_.start(window, message, [folder = store.folder(), id = id_, cached, terms]
+        pending_ = reader_.start(window, message, [folder = store.folder(), id = id_, cached, cachedSensitive, terms]
                                  (const LatestJob<Result>::Ticket& ticket) {
             Result result;
             result.body = cached;
@@ -170,6 +172,8 @@ public:
                     break;
                 }
             }
+            if (result.body && !ticket.cancelled())
+                result.sensitive = cached ? cachedSensitive : sensitiveText(*result.body);
             if (result.body && !ticket.cancelled())
                 result.pages.build(*result.body, terms, [&] { return ticket.cancelled(); });
             return result;
@@ -191,6 +195,7 @@ public:
     }
     bool changed() { return std::exchange(changed_, false); }
     bool pending() const { return pending_; }
+    bool sensitive() const { return result_.sensitive; }
     bool failed() const { return failed_; }
     const TextPages& pages() const { return result_.pages; }
     std::wstring_view visible(const Clip& fallback) const {
