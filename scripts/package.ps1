@@ -1,22 +1,40 @@
+[CmdletBinding()]
+param([switch]$CheckedBuild)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
-& (Join-Path $PSScriptRoot 'build.cmd')
-if ($LASTEXITCODE -ne 0) {
-    throw "CopiPop build failed with exit code $LASTEXITCODE."
+if ($CheckedBuild) {
+    # Only stage a copy of the executable just tested. Never replace the running portable app.
+    $output = Join-Path $root 'build/package'
+    [IO.Directory]::CreateDirectory($output) | Out-Null
+    $candidate = Join-Path $root 'build/CopiPop-check.exe'
+    $exe = Join-Path $output 'CopiPop.exe'
+    Copy-Item -LiteralPath $candidate -Destination $exe
+    if ((Get-FileHash -LiteralPath $exe).Hash -ne (Get-FileHash -LiteralPath $candidate).Hash) {
+        throw 'Tested executable changed during staging.'
+    }
+} else {
+    & (Join-Path $PSScriptRoot 'build.cmd')
+    if ($LASTEXITCODE -ne 0) { throw "CopiPop build failed with exit code $LASTEXITCODE." }
+    $output = Join-Path $root 'dist'
+    $exe = Join-Path $output 'CopiPop.exe'
 }
-
-$exe = Join-Path $root 'dist/CopiPop.exe'
 $readme = Join-Path $root 'README.md'
 $icon = Join-Path $root 'assets/copipop.svg'
 $version = (Get-Item -LiteralPath $exe).VersionInfo
 if ($version.ProductName -cne 'CopiPop' -or $version.ProductVersion -notmatch '^\d+\.\d+\.\d+$') {
     throw 'CopiPop.exe has invalid product version metadata.'
 }
-$label = "$($version.ProductMajorPart).$($version.ProductMinorPart)"
-if ($version.ProductBuildPart -ne 0) {
-    $label += ".$($version.ProductBuildPart)"
+$header = [IO.File]::ReadAllText((Join-Path $root 'src/version.h'))
+$expected = foreach ($component in 'MAJOR','MINOR','PATCH') {
+    $values = [regex]::Matches($header, "(?m)^#define COPIPOP_VERSION_$component ([0-9]+)\r?$")
+    if ($values.Count -ne 1) { throw "Invalid version field $component" }
+    $values[0].Groups[1].Value
 }
-$archive = Join-Path $root "dist/CopiPop-$label-windows-x64.zip"
+$label = $expected -join '.'
+if ($label -cne $version.ProductVersion -or $label -cne $version.FileVersion) {
+    throw 'Version resource disagrees with src/version.h.'
+}
+$archive = Join-Path $output "CopiPop-$label-windows-x64.zip"
 
 # Build and verify beside the target. A failed write must not truncate the
 # previous package or accidentally ship local user data.
