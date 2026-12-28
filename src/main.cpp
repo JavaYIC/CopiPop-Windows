@@ -13,6 +13,7 @@
 
 #include "brand.h"
 #include "controls.h"
+#include "content_jobs.h"
 #include "clipboard.h"
 #include "dialog.h"
 #include "favorites.h"
@@ -54,6 +55,7 @@ constexpr UINT trayMessage = WM_APP + 1;
 constexpr UINT revealMessage = WM_APP + 2;
 constexpr UINT updateReadyMessage = WM_APP + 3;
 constexpr UINT thumbnailsReadyMessage = WM_APP + 4;
+constexpr UINT imageReadyMessage = WM_APP + 5, searchReadyMessage = WM_APP + 6;
 constexpr UINT_PTR captureTimer = 1;
 constexpr UINT_PTR pasteTimer = 2;
 constexpr UINT_PTR updateCheckTimer = 3;
@@ -388,8 +390,12 @@ private:
     bool hasQuery_ = false;
     std::wstring activeFilters_, emptyHint_, lastPreview_;
     ClipSearch searchIndex_;
+    LongTextSearch longSearch_;
+    LatestJob<PreviewBitmap> imageLoader_;
+    bool imagePending_ = false;
+    Clip selectedPreview_;
     uint64_t lastPreviewId_ = 0;
-    int markdownWidth_ = 0;
+    int markdownWidth_ = 0, measuredWidth_ = 0, measuredHeight_ = 0, measuredDpi_ = 0;
     bool rendered_ = false, multiple_ = false;
     std::optional<bool> lastMultiMode_, lastPinned_;
     bool feedbackProblem_ = false;
@@ -1744,7 +1750,9 @@ void App::rebuildList(uint64_t focus) {
     auto original = focus ? std::vector<uint64_t>{focus} : selectedIds();
     std::sort(original.begin(), original.end());
     if (!focus) focus = current();
-    searchIndex_.begin(fold(trim(controlText(search_))), store_.revision());
+    const auto query = fold(trim(controlText(search_)));
+    searchIndex_.begin(query, store_.revision());
+    longSearch_.begin(window_, searchReadyMessage, store_, query);
     const auto now = std::time(nullptr);
     const int64_t threshold = timeFilter_ ? now - timeRanges[timeFilter_] : 0;
     std::vector<const Clip*> matches;
@@ -1760,7 +1768,8 @@ void App::rebuildList(uint64_t focus) {
             (!folder_.empty() && folder_ != item.group) ||
             (typeFilter_ && kinds[typeFilter_ - 1].kind != item.kind) ||
             (!sourceFilter_.empty() && sourceFilter_ != item.source) ||
-            (threshold && item.copied < threshold) || !searchIndex_.matches(item)) continue;
+            (threshold && item.copied < threshold) ||
+            (!searchIndex_.matches(item) && !longSearch_.matches(item.id))) continue;
         matches.push_back(&item);
     }
     if (sort_ == oldestId) {
@@ -1904,10 +1913,20 @@ void App::preview() {
     if (imageId != imageId_) {
         if (image_) DeleteObject(std::exchange(image_, nullptr));
         imageId_ = imageId;
-        Payload payload;
-        if (imageId && store_.load(imageId, payload))
-            image_ = makeImagePreview(payload, 2048, 2048, &imageInfo_);
+        imageLoader_.cancel();
+        imagePending_ = imageId && imageLoader_.start(window_, imageReadyMessage,
+            [folder = store_.folder(), imageId](const LatestJob<PreviewBitmap>::Ticket& ticket) {
+                return decodeSelection(folder, imageId, ticket);
+            });
     }
+    const Clip* detail = clip;
+    if (clip && clip->abbreviated && !multiple_) {
+        if (selectedPreview_.id != clip->id || selectedPreview_.revision != clip->revision) {
+            selectedPreview_ = {};
+            if (store_.readPreview(clip->id, selectedPreview_)) selectedPreview_.revision = clip->revision;
+        }
+        if (selectedPreview_.id) detail = &selectedPreview_;
+    } else if (selectedPreview_.id) selectedPreview_ = {};
     emptyHint_.clear();
     previewTitle_.clear();
     previewDetails_.clear();
@@ -1931,8 +1950,9 @@ void App::preview() {
             previewDetails_ += L"  ·  " + group;
         }
         else if (clip->group.empty() && !clip->source.empty() && clip->source != L"Markdown") previewDetails_ += L"  ·  " + sourceName(clip->source);
-        text = clip->text;
-        if (imageId && !image_) text = L"此图片暂时无法预览，仍可尝试粘贴。";
+        text = detail->text;
+        if (detail->abbreviated) text += L"\r\n（暂时无法读取完整预览）";
+        if (imageId && !image_) text = imagePending_ ? L"正在载入图片…" : L"此图片暂时无法预览，仍可尝试粘贴。";
         if (!clip->tags.empty()) text += L"\r\n标签  " + clip->tags;
         if (!clip->keyword.empty()) text += L"\r\n缩写  " + clip->keyword;
     } else if (ids.size() > 1) {
@@ -1948,8 +1968,8 @@ void App::preview() {
             emptyHint_ = L"在左侧选一条记录，查看完整内容。";
             action = L"选择第一条";
         } else if (hasQuery_ || !activeFilters_.empty()) {
-            previewTitle_ = L"没有匹配的记录";
-            emptyHint_ = L"换个关键词，或清除当前搜索和筛选。";
+            previewTitle_ = longSearch_.pending() ? L"正在搜索长文本…" : L"没有匹配的记录";
+            emptyHint_ = longSearch_.pending() ? L"可以继续输入关键词。" : L"换个关键词，或清除当前搜索和筛选。";
             action = L"清除搜索和筛选";
         } else if (favoritesOnly_) {
             previewTitle_ = rootOnly_ || !folder_.empty() ? L"这个分组还没有内容" : L"还没有收藏";
@@ -1976,11 +1996,11 @@ void App::preview() {
             GetWindowRect(body_, &r);
             MapWindowPoints(nullptr, window_, reinterpret_cast<POINT*>(&r), 2);
             MoveWindow(markdown_, r.left, r.top, r.right - r.left, r.bottom - r.top, FALSE);
-            const bool reflow = markdownWidth_ != r.right - r.left && clip->text.find(L'|') != clip->text.npos;
+            const bool reflow = markdownWidth_ != r.right - r.left && detail->text.find(L'|') != detail->text.npos;
             markdownWidth_ = r.right - r.left;
             rendered = sameContent && rendered_ && !reflow;
-            if (!rendered) rendered = renderMarkdown(markdown_, clip->text,
-                std::wstring_view(text).substr(clip->text.size()));
+            if (!rendered) rendered = renderMarkdown(markdown_, detail->text,
+                std::wstring_view(text).substr(detail->text.size()));
         }
     }
     if (markdown_) ShowWindow(markdown_, rendered ? SW_SHOWNA : SW_HIDE);
@@ -1988,7 +2008,16 @@ void App::preview() {
     lastPreviewId_ = nextId;
     lastPreview_ = std::move(text);
     rendered_ = rendered;
-    if (!rendered && !image_ && have) {
+    RECT bounds{};
+    GetWindowRect(body_, &bounds);
+    const auto width = bounds.right - bounds.left, height = bounds.bottom - bounds.top;
+    // Toggling the EDIT scrollbar forces two full word-wrap passes on long
+    // text. Keep the measured result while only the history list changes.
+    if (!rendered && !image_ && have && (!sameContent || measuredWidth_ != width ||
+        measuredHeight_ != height || measuredDpi_ != dpi_)) {
+        measuredWidth_ = width;
+        measuredHeight_ = height;
+        measuredDpi_ = dpi_;
         // Measure at the full text width so short snippets don't show a disabled scrollbar.
         ShowScrollBar(body_, SB_VERT, FALSE);
         RECT textArea{};
@@ -3133,6 +3162,9 @@ LRESULT App::process(UINT message, WPARAM wParam, LPARAM lParam) {
             historyViewport_.releaseBuffer();
             if (image_) DeleteObject(std::exchange(image_, nullptr));
             imageId_ = 0;
+            imageLoader_.cancel();
+            imagePending_ = false;
+            selectedPreview_ = {};
             searchIndex_.begin(L"", store_.revision());
             thumbnails_.request(window_, thumbnailsReadyMessage, u(thumbnailSize), {});
         } else if (search_) {
@@ -3223,6 +3255,22 @@ LRESULT App::process(UINT message, WPARAM wParam, LPARAM lParam) {
         return 0;
     case updateReadyMessage:
         handleUpdateResult();
+        return 0;
+    case imageReadyMessage:
+        if (auto result = imageLoader_.take()) {
+            imagePending_ = false;
+            if (image_) DeleteObject(image_);
+            image_ = result->bitmap.release();
+            imageInfo_ = result->info;
+            preview();
+        }
+        return 0;
+    case searchReadyMessage:
+        if (longSearch_.collect()) {
+            if (!longSearch_.complete()) status(L"部分长文本暂时无法搜索，请重新输入关键词。", true);
+            if (!busy_ && !groupDrag_ && IsWindowVisible(window_)) rebuildList();
+            else contentDirty_ = true;
+        }
         return 0;
     case thumbnailsReadyMessage:
         if (thumbnails_.collect() && IsWindowVisible(list_)) InvalidateRect(list_, nullptr, FALSE);
@@ -3342,6 +3390,8 @@ LRESULT App::process(UINT message, WPARAM wParam, LPARAM lParam) {
         if (lastFavorites_) store_.saveFavoriteView(*lastFavorites_);
         KillTimer(window_, notesTimer);
         if (notesWatch_ != INVALID_HANDLE_VALUE) FindCloseChangeNotification(notesWatch_);
+        imageLoader_.stop();
+        longSearch_.stop();
         thumbnails_.stop();
         KillTimer(window_, updateCheckTimer);
         KillTimer(window_, updateApplyTimer);

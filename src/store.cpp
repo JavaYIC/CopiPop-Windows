@@ -12,7 +12,6 @@
 
 #include <algorithm>
 #include <array>
-#include <algorithm>
 #include <iterator>
 #include <chrono>
 #include <climits>
@@ -401,10 +400,19 @@ bool Store::applyChanges(const ChangeSet& delta) {
     return refresh();
 }
 
+bool Store::readPreview(uint64_t id, Clip& clip) const {
+    if (!db_) return false;
+    Statement row(db_, (std::string("SELECT ") + Columns + " FROM clips WHERE id=?").c_str());
+    if (!row || !row.bind(1, static_cast<int64_t>(id)) || row.step() != SQLITE_ROW) return false;
+    clip = readClip(row);
+    return true;
+}
+
 bool Store::refresh() {
     if (!fullRefresh_ && dirty_.empty()) return true;
     const bool all = fullRefresh_ || dirty_.size() > 256;
-    auto select = std::string("SELECT ") + Columns + " FROM clips WHERE "
+    // Fetch one extra character to distinguish a prefix from an exact fit.
+    std::string select = "SELECT id,copied,kind,pinned,title,substr(preview,1,385),source,group_name,tags,keyword FROM clips WHERE "
         "NOT EXISTS (SELECT 1 FROM favorite_trash WHERE clip_id=clips.id AND hidden=1)";
     if (!all) {
         select += " AND id IN (";
@@ -419,6 +427,8 @@ bool Store::refresh() {
     int result = SQLITE_DONE;
     while ((result = row.step()) == SQLITE_ROW) {
         auto& item = next.emplace_back(readClip(row));
+        item.abbreviated = item.text.size() > 384;
+        if (item.abbreviated) truncate(item.text, 384);
         item.revision = revision_ + 1;
     }
     if (result != SQLITE_DONE) return false;
@@ -1107,10 +1117,10 @@ bool Store::update(Clip clip) {
     Transaction edit(db_);
     NoteChanges files(favorites_, db_);
     if (!edit || !updateNote(files, clip, nullptr)) return false;
-    Statement row(db_, "UPDATE clips SET copied=?,kind=?,pinned=?,title=?,preview=?,source=?,group_name=?,tags=?,"
-                       "keyword=? WHERE id=?");
+    Statement row(db_, "UPDATE clips SET copied=?,kind=?,pinned=?,title=?,preview=CASE WHEN ?11 THEN preview ELSE ?5 END,"
+                       "source=?6,group_name=?7,tags=?8,keyword=?9 WHERE id=?10");
     const auto id = static_cast<int64_t>(clip.id);
-    if (!row || !bindClip(row, clip) || !row.bind(10, id) || row.step() != SQLITE_DONE ||
+    if (!row || !bindClip(row, clip) || !row.bind(10, id) || !row.bind(11, clip.abbreviated) || row.step() != SQLITE_DONE ||
         sqlite3_changes(db_) != 1 || !prune(db_, id) || !edit.commit()) return false;
     files.commit();
     return refresh();

@@ -77,10 +77,18 @@ struct AppTests {
         const auto wheels = ms(start);
         const auto search = Clock::now();
         SetWindowTextW(app.search_, L"Title 7777");
+        const auto initial = ms(search);
+#if __has_include("../src/content_jobs.h")
+        while (app.longSearch_.pending() && ms(search) < 15000) {
+            if (app.longSearch_.collect()) app.rebuildList();
+            else Sleep(1);
+        }
+        CHECK(!app.longSearch_.pending() && (chars <= 384 || app.longSearch_.complete()));
+#endif
         CHECK(app.visible_.size() == (count == 10000 ? 1u : 0u));
         std::printf("n=%d chars=%d open=%.2fms private=%.1fMiB working=%.1fMiB write50=%.2fms list50=%.2fms"
-            " wheel300=%.2fms filter=%.2fms\n", count, chars, open, mem.PrivateUsage / 1048576.0,
-            mem.WorkingSetSize / 1048576.0, writes[8], ui[8], wheels, ms(search));
+            " wheel300=%.2fms filterUI=%.2fms filterAll=%.2fms\n", count, chars, open, mem.PrivateUsage / 1048576.0,
+            mem.WorkingSetSize / 1048576.0, writes[8], ui[8], wheels, initial, ms(search));
         DestroyWindow(window);
     }
 };

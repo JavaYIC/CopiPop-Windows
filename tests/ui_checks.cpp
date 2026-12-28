@@ -226,6 +226,44 @@ struct AppTests {
     HWND window;
     void command(int id) { SendMessageW(window, WM_COMMAND, id, 0); }
 
+    void waitForContent() {
+        const auto until = GetTickCount64() + 5000;
+        while ((app.imagePending_ || app.longSearch_.pending()) && GetTickCount64() < until) {
+            qa::pump();
+            Sleep(2);
+        }
+        CHECK(!app.imagePending_ && !app.longSearch_.pending());
+    }
+
+    void longSearchChecks() {
+        command(historyId);
+        Clip clip;
+        clip.title = L"long note";
+        clip.kind = Kind::Text;
+        const auto body = std::wstring(500, L'文') + L"AfterPrefix" + std::wstring(17000, L'长') + L"TailToken";
+        clip.text = body.substr(0, 16384);
+        uint64_t id = 0;
+        CHECK(app.store_.add(clip, makeTextPayload(body), &id));
+        app.rebuildList(id);
+        CHECK(app.find(id)->abbreviated && app.lastPreview_ == clip.text);
+        SetWindowTextW(app.search_, L"xyz-not-found");
+        SetWindowTextW(app.search_, L"NOTE AFTERPREFIX");
+        waitForContent();
+        CHECK(app.visible_.size() == 1 && app.current() == id);
+        SetWindowTextW(app.search_, L"TailToken");
+        waitForContent();
+        CHECK(app.visible_.size() == 1 && app.current() == id);
+        SetWindowTextW(app.search_, L"missing");
+        SetWindowTextW(app.search_, L"");
+        waitForContent();
+        CHECK(app.current() && app.visible_.size() == app.store_.items().size());
+        CHECK(app.store_.erase(id));
+        app.rebuildList(1);
+        app.rebuildList(4);
+        waitForContent();
+        CHECK(app.current() == 4 && !app.image_ && !app.imageId_);
+    }
+
     void seed() {
         const auto now = std::time(nullptr);
         auto add = [&](int index, Kind kind, const wchar_t* title, const wchar_t* source,
@@ -401,6 +439,7 @@ struct AppTests {
         CHECK(app.current() == 0 && !IsWindowVisible(app.paste_));
         command(emptyActionId);
         CHECK(app.current() == 1 && IsWindowVisible(app.paste_));
+        waitForContent();
         auto bitmap = app.image_;
         CHECK(bitmap);
         view(nullptr, 884, 505);
@@ -1015,10 +1054,12 @@ struct AppTests {
     void lifecycleChecks() {
         command(historyId);
         app.rebuildList(1);
+        waitForContent();
         CHECK(app.image_);
         SendMessageW(window, WM_CLOSE, 0, 0);
         CHECK(!IsWindowVisible(window) && !app.image_ && app.historyViewport_.buffer == nullptr);
         ShowWindow(window, SW_SHOW);
+        waitForContent();
         CHECK(app.image_ && IsWindowVisible(window));
 
         app.updateTask_ = UpdateTask::Check;
@@ -1098,6 +1139,7 @@ struct AppTests {
         CHECK(IsWindowVisible(window) && !app.listen_ && !app.tray_.hWnd);
         view(L"initial");
         seed();
+        waitForContent();
         CHECK(app.image_ && app.visible_.size() == 10);
         view(L"history");
         sunnyBayChecks();
@@ -1140,6 +1182,7 @@ struct AppTests {
         favoriteHotkeyChecks();
         groupChecks();
         editorChecks();
+        longSearchChecks();
         lifecycleChecks();
         hotkeySettingsChecks();
     }

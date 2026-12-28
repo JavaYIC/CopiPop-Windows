@@ -24,6 +24,33 @@ static Clip lookup(const Store& db, uint64_t id) {
     throw std::runtime_error("missing test clip");
 }
 
+static void longBody(const fs::path& path) {
+    Store db(path);
+    CHECK(db.open());
+    const auto body = std::wstring(383, L'测') + L"🌤 后半部 TEXT" + std::wstring(18000, L'字') + L"END";
+    auto original = note(L"长文", body, false);
+    CHECK(db.capture(original, makeTextPayload(body)));
+    auto row = lookup(db, 1);
+    CHECK(row.abbreviated && row.text.size() == 383 && !IS_HIGH_SURROGATE(row.text.back()));
+    row.pinned = true;
+    row.group = L"示例";
+    CHECK(db.update(row));
+    row.title = L"新标题";
+    row.tags = L"保留";
+    CHECK(db.update(row));
+    Clip detail;
+    std::wstring file;
+    CHECK(db.readPreview(1, detail) && detail.text == body.substr(0, 16384) && detail.tags == row.tags);
+    CHECK(readNote(db.favoriteFile(1), file) && file == body);
+    Payload stored;
+    CHECK(db.load(1, stored) && plainText(stored) == body);
+    CHECK(db.exportLibrary(path / L"full.cnl"));
+    Store copy(path / L"copy");
+    CHECK(copy.open() && copy.importLibrary(path / L"full.cnl"));
+    CHECK(copy.readPreview(1, detail) && detail.text == body.substr(0, 16384));
+    CHECK(copy.load(1, stored) && plainText(stored) == body);
+}
+
 static void rollback(const fs::path& root) {
     CHECK(fs::create_directory(root));
     auto clip = note(L"草稿", L"draft");
@@ -462,6 +489,7 @@ static void bulkRecovery(const fs::path& root) {
 }
 
 void storageTests(const fs::path& root) {
+    longBody(root / L"long");
     recovery(root / L"recovery");
     bulkRecovery(root / L"mass");
     newestSource(root / L"sources");

@@ -49,6 +49,8 @@ public:
 
     bool open();
     bool openReadOnly();
+    const std::filesystem::path& folder() const noexcept { return folder_; }
+    bool readPreview(uint64_t id, Clip& clip) const;
     FavoriteView favoriteView() const;
     bool saveFavoriteView(const FavoriteView& view);
     // Ordering within Favorites is independent of Clip::pinned (membership).

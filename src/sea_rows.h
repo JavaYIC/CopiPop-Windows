@@ -109,6 +109,7 @@ inline std::wstring subtitle(const Clip& clip) {
     }
     if (!clip.keyword.empty()) return L"缩写 · " + clip.keyword;
     if (!clip.tags.empty()) return clip.tags;
+    if (clip.abbreviated) return L"打开查看完整内容";
     return clip.text.empty() ? L"空白笔记" : std::to_wstring(clip.text.size()) + L" 个字符";
 }
 

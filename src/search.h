@@ -31,6 +31,7 @@ inline std::wstring sourceName(const std::wstring& source) {
 // 8 MiB and reuse one scratch buffer for entries beyond the budget.
 class ClipSearch {
 public:
+    explicit ClipSearch(bool cache = true) : cacheEnabled_(cache) {}
     void begin(const std::wstring& foldedQuery, uint64_t revision) {
         terms_.clear();
         auto upper = foldedQuery;
@@ -77,14 +78,14 @@ private:
         scratch_.append(c.title).append(L"\n").append(c.text).append(L"\n").append(c.source).append(L"\n")
             .append(source).append(L"\n").append(c.group).append(L"\n").append(c.tags).append(L"\n").append(c.keyword);
         CharLowerBuffW(scratch_.data(), static_cast<DWORD>(scratch_.size()));
-        if (cachedChars_ + scratch_.size() > 4 * 1024 * 1024) return scratch_;
+        if (!cacheEnabled_ || cachedChars_ + scratch_.size() > 4 * 1024 * 1024) return scratch_;
         cachedChars_ += scratch_.size();
         return cache_.emplace(c.id, scratch_).first->second;
     }
 
     uint64_t revision_ = 0;
     size_t cachedChars_ = 0;
-    bool caseSensitive_ = true;
+    bool cacheEnabled_, caseSensitive_ = true;
     std::vector<std::wstring> terms_;
     std::unordered_map<uint64_t, std::wstring> cache_;
     std::wstring scratch_;
