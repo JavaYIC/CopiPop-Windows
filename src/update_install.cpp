@@ -1,5 +1,6 @@
 #include "update_install.h"
 #include "update_version.h"
+#include "database_check.h"
 
 #include <windows.h>
 #include <objbase.h>
@@ -21,6 +22,7 @@ namespace {
 
 namespace fs = std::filesystem;
 
+constexpr wchar_t probeArgument[] = L"--copipop-check-database";
 constexpr wchar_t applyArgument[] = L"--copipop-apply-update";
 constexpr wchar_t cleanupArgument[] = L"--copipop-clean-update";
 constexpr wchar_t rollbackArgument[] = L"--copipop-update-rolled-back";
@@ -247,17 +249,42 @@ Handle startProcess(const fs::path& executable, const std::wstring& arguments,
     return Handle(child.hProcess);
 }
 
-bool restart(const fs::path& executable, bool rolledBack = false) {
+bool probeDatabase(const fs::path& candidate) {
+    auto parent = inheritCurrentProcess();
+    if (!parent.valid()) return false;
+    const HANDLE inherited = parent.get();
+    const auto command = std::wstring(probeArgument) + L" " + handleText(inherited);
+    auto probe = startProcess(candidate,command,&inherited,1);
+    DWORD code = 1;
+    return probe.valid() && WaitForSingleObject(probe.get(),60000)==WAIT_OBJECT_0 &&
+           GetExitCodeProcess(probe.get(),&code) && code==0;
+}
+
+enum class Startup { Ready, Failed, Unconfirmed };
+HANDLE startupEvent = nullptr;
+
+Startup restart(const fs::path& executable, bool rolledBack = false) {
     auto process = inheritCurrentProcess();
-    if (!process.valid()) return false;
-    const auto inherited = process.get();
-    auto arguments = std::wstring(cleanupArgument) + L" " + handleText(inherited);
+    SECURITY_ATTRIBUTES inheritance{sizeof(inheritance),nullptr,TRUE};
+    Handle ready(CreateEventW(&inheritance,TRUE,FALSE,nullptr));
+    if (!process.valid() || !ready.valid()) return Startup::Failed;
+    const HANDLE inherited[]{process.get(),ready.get()};
+    auto arguments = std::wstring(cleanupArgument) + L" " + handleText(process.get()) + L" " + handleText(ready.get());
     if (rolledBack) arguments += std::wstring(L" ") + rollbackArgument;
-    auto launched = startProcess(executable, arguments, &inherited, 1);
-    if (!launched.valid()) return false;
-    if (WaitForSingleObject(launched.get(), 1100) != WAIT_OBJECT_0) return true;
-    DWORD code = 0;
-    return GetExitCodeProcess(launched.get(), &code) && code == 0;
+    auto launched = startProcess(executable,arguments,inherited,2);
+    if (!launched.valid()) return Startup::Failed;
+
+    // A living process or exit code zero alone doesn't mean initialization worked.
+    const HANDLE signals[]{ready.get(),launched.get()};
+    const auto result = WaitForMultipleObjects(2,signals,FALSE,60000);
+    if (result==WAIT_OBJECT_0+1) return Startup::Failed;
+    if (result!=WAIT_OBJECT_0) return Startup::Unconfirmed;
+    if (rolledBack) return Startup::Ready;
+    const auto exit = WaitForSingleObject(launched.get(),15000);
+    if (exit==WAIT_TIMEOUT) return Startup::Ready;
+    DWORD code = 1;
+    if (exit!=WAIT_OBJECT_0 || !GetExitCodeProcess(launched.get(),&code)) return Startup::Unconfirmed;
+    return code==0 ? Startup::Ready : Startup::Failed;
 }
 
 bool restored(const fs::path& executable, const fs::path& backup, const fs::path& helper) {
@@ -296,12 +323,23 @@ int apply(const Handle& original, const Handle& ready, const UpdateRelease& rele
     }
 
     if (sameContents(target, helper) && newBuildIsValid(target, candidate, release) &&
-        replaceExecutable(target, candidate, backup) && restart(target)) {
-        removeStage(stage, false);
-        return 0;
+        probeDatabase(candidate) && sameContents(target, helper) && newBuildIsValid(target,candidate,release) &&
+        replaceExecutable(target,candidate,backup)) {
+        const auto status = verifyUpdateFile(target,release) ? restart(target) : Startup::Failed;
+        if (status==Startup::Ready) {
+            removeStage(stage,false);
+            return 0;
+        }
+        if (status==Startup::Unconfirmed) {
+            // Don't terminate an unresponsive process or overwrite a possibly open database.
+            const auto text = L"新版尚未确认启动。已保留旧版程序，请先退出新版，再从此处恢复程序文件：\n" +
+                              backup.wstring();
+            MessageBoxW(nullptr,text.c_str(),L"CopiPop",MB_OK|MB_ICONWARNING);
+            return 2;
+        }
     }
 
-    if (restored(target, backup, helper) && restart(target, true)) {
+    if (restored(target, backup, helper) && restart(target, true)==Startup::Ready) {
         removeStage(stage, false);
     } else {
         const auto error = L"无法重新启动 CopiPop。可恢复的程序文件位于：\n" + stage.wstring();
@@ -316,7 +354,9 @@ bool cleanPreviousStage(Handle helper) {
     const auto current = processImage(GetCurrentProcess());
     if (!validStage(path, current)) return false;
     std::thread([helper = std::move(helper), stage = path.parent_path()] {
-        if (WaitForSingleObject(helper.get(), 120000) != WAIT_OBJECT_0) return;
+        DWORD code = 2;
+        if (WaitForSingleObject(helper.get(), 120000) != WAIT_OBJECT_0 ||
+            !GetExitCodeProcess(helper.get(),&code) || code>1) return;
         for (unsigned attempt = 0; attempt < 12 && !removeStage(stage, true); ++attempt) Sleep(150);
     }).detach();
     return true;
@@ -364,6 +404,13 @@ bool launchUpdateInstaller(const fs::path& downloadedFile, const UpdateRelease& 
     return false;
 }
 
+bool awaitingUpdateStartup() { return startupEvent != nullptr; }
+
+void confirmUpdateStartup() {
+    Handle event(std::exchange(startupEvent,nullptr));
+    if (event.valid()) SetEvent(event.get());
+}
+
 std::optional<int> handleUpdateCommand() {
     int count = 0;
     const std::unique_ptr<LPWSTR, decltype(&LocalFree)> arguments(
@@ -371,11 +418,28 @@ std::optional<int> handleUpdateCommand() {
     if (!arguments || count < 2) return std::nullopt;
     const auto argv = arguments.get();
     const std::wstring_view mode(argv[1]);
+    if (mode == probeArgument) {
+        if (count!=3) return 1;
+        Handle helper(parseHandle(argv[2]));
+        const auto candidate = processImage(GetCurrentProcess());
+        const auto path = processImage(helper.get());
+        if (!helper.valid() || candidate.filename()!=candidateName || candidate.parent_path()!=path.parent_path() ||
+            !validStage(path,path.parent_path().parent_path()/L"CopiPop.exe")) return 1;
+        return checkUpgradeDatabase(path.parent_path().parent_path()) ? 0 : 1;
+    }
     if (mode == cleanupArgument) {
-        const bool rolledBack = count == 4 && std::wstring_view(argv[3]) == rollbackArgument;
-        if (count != 3 && !rolledBack) return 1;
-        if (cleanPreviousStage(Handle(parseHandle(argv[2]))) && rolledBack) {
-            MessageBoxW(nullptr, L"此次更新未完成，已恢复原有版本。", L"CopiPop",
+        const bool legacyRollback = count==4 && std::wstring_view(argv[3])==rollbackArgument;
+        const bool rolledBack = legacyRollback || (count==5 && std::wstring_view(argv[4])==rollbackArgument);
+        if (count!=3 && count!=4 && !rolledBack) return 1;
+        if (!cleanPreviousStage(Handle(parseHandle(argv[2])))) return 1;
+        if (count>=4 && !legacyRollback) {
+            startupEvent = parseHandle(argv[3]);
+            if (!startupEvent) return 1;
+        }
+        if (rolledBack) {
+            // Keep the helper alive until this process has taken over stage cleanup.
+            confirmUpdateStartup();
+            MessageBoxW(nullptr, L"新版未通过数据检查或启动确认，已保留原有版本。", L"CopiPop",
                 MB_OK | MB_ICONINFORMATION);
         }
         return std::nullopt;

@@ -2,6 +2,7 @@
 #include "clipboard.h"
 #include "favorites.h"
 #include "store_sql.h"
+#include "database_check.h"
 #include "note_snapshot.h"
 
 #ifndef NOMINMAX
@@ -298,7 +299,7 @@ bool Store::open() {
             "CREATE TABLE IF NOT EXISTS favorite_view(id INTEGER PRIMARY KEY CHECK(id=1),"
             "group_name TEXT NOT NULL,root_only INTEGER NOT NULL,selected_id INTEGER NOT NULL,"
             "top_id INTEGER NOT NULL,row_offset INTEGER NOT NULL,preview_offset INTEGER NOT NULL);";
-        if (execute(db_, schema) && setupRecovery() && refresh()) {
+        if (supportedDatabase(db_) && execute(db_, schema) && setupRecovery() && refresh()) {
             favorites_ = folder_ / L"Favorites";
             Statement config(db_, "SELECT folder FROM favorite_config WHERE id=1");
             if (config && config.step() == SQLITE_ROW) {

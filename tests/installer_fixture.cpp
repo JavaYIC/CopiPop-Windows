@@ -20,7 +20,7 @@ int WINAPI wWinMain(_In_ HINSTANCE, _In_opt_ HINSTANCE, _In_ PWSTR args, _In_ in
     using namespace clipnest;
     const auto self = processImage(GetCurrentProcess());
     auto root = self.parent_path();
-    if (self.filename() == helperName) root = root.parent_path();
+    if (self.filename() == helperName || self.filename() == candidateName) root = root.parent_path();
     if (root.parent_path().filename().native().find(L"CopiPop-test-") != 0 ||
         root.filename().native().find(L"install-") != 0 ||
         !fs::is_regular_file(root / L"fixture-only.txt")) return 11;
@@ -36,9 +36,15 @@ int WINAPI wWinMain(_In_ HINSTANCE, _In_opt_ HINSTANCE, _In_ PWSTR args, _In_ in
     if (!version) return 14;
     if ((*version)[2] == 2 && root.filename() == L"install-rollback")
         return 15; // Simulate a failed startup before the helper commits the new EXE.
+    if ((*version)[2]==2) {
+        if (!awaitingUpdateStartup()) return 18;
+        if (root.filename()==L"install-no-confirm") return 0;
+        confirmUpdateStartup();
+        if (root.filename()==L"install-delayed") { Sleep(1900); return 19; }
+    }
     const bool restored = command.find(rollbackArgument) != command.npos;
     if (restored != notified || (*version)[2] != (restored ? 1u : 2u)) return 16;
-    for (int i = 0; i < 250; ++i) {
+    for (int i = 0; i < 1000; ++i) {
         bool cleaned = true;
         for (const auto& entry : fs::directory_iterator(root))
             if (entry.path().filename().native().find(stagePrefix) == 0) cleaned = false;

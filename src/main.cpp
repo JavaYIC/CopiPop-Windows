@@ -16,6 +16,7 @@
 #include "content_jobs.h"
 #include "clipboard.h"
 #include "database_privacy.h"
+#include "database_check.h"
 #include "dialog.h"
 #include "favorites.h"
 #include "group_tree.h"
@@ -2374,7 +2375,7 @@ void App::handleUpdateResult() {
     updateTask_ = UpdateTask::Idle;
     EnableWindow(upgrade_, TRUE);
     SetWindowTextW(upgrade_, L"升级并重启");
-    status(L"更新失败。请检查网络和程序目录的写入权限后重试。", true);
+    status(L"更新未完成，请检查网络、签名及程序目录写入权限。", true);
 }
 
 void App::collectHistory(bool drain) {
@@ -3995,12 +3996,7 @@ std::filesystem::path dataPath() {
     const auto length = GetModuleFileNameW(nullptr, file.data(), static_cast<DWORD>(file.size()));
     if (!length || length >= file.size()) return {};
     file.resize(length);
-    const auto folder = std::filesystem::path(file).parent_path();
-    const auto current = folder / L"CopiPopData";
-    const auto legacy = folder / L"ClipNestData";
-    std::error_code error;
-    if (std::filesystem::exists(current, error) || error) return current;
-    return std::filesystem::is_directory(legacy, error) ? legacy : current;
+    return portableData(std::filesystem::path(file).parent_path());
 }
 
 }  // namespace
@@ -4031,6 +4027,7 @@ int WINAPI wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE, _In_ PWSTR, _In
     auto instanceApp = std::make_unique<App>(data);
     auto& app = *instanceApp;
     if (!app.open()) {
+        if (awaitingUpdateStartup()) return 1;
         const auto message = L"无法打开程序旁的 " + data.filename().wstring() +
             L" 文件夹。请将程序解压到可写目录后再试。";
         MessageBoxW(nullptr, message.c_str(), L"CopiPop", MB_OK | MB_ICONERROR);
@@ -4045,8 +4042,13 @@ int WINAPI wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE, _In_ PWSTR, _In
     app.startMonitoring();
     app.show();
     MSG message{};
+    bool initialized = false;
     int result;
     while ((result = GetMessageW(&message, nullptr, 0, 0)) > 0) {
+        if (!initialized) {
+            initialized = true;
+            confirmUpdateStartup();
+        }
         if (app.handleInput(message)) continue;
         if (IsDialogMessageW(window, &message)) continue;
         TranslateMessage(&message);

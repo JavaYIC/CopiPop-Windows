@@ -12,5 +12,7 @@ bool launchUpdateInstaller(const std::filesystem::path& downloadedFile, const Up
 
 // Call before the normal application obtains its single-instance mutex.
 std::optional<int> handleUpdateCommand();
+bool awaitingUpdateStartup();
+void confirmUpdateStartup();
 
 }

@@ -1,4 +1,6 @@
 #include "test_support.h"
+#include "../src/database_check.h"
+#include "../src/store.h"
 // Compile the production parser directly to test its internal, non-exported helpers.
 #include "../src/update_network.cpp"
 
@@ -15,6 +17,11 @@ static void installTest(const fs::path& data, std::wstring_view scenario) {
     writeFile(dir / L"fixture-only.txt", "synthetic update fixture");
     CHECK(fs::copy_file(before, target) && fs::copy_file(after, candidate));
 
+    const auto db = dir/L"CopiPopData"/L"clipnest.sqlite3";
+    if (scenario==L"database") {
+        CHECK(fs::create_directory(db.parent_path()));
+        writeFile(db,"synthetic incompatible database");
+    }
     auto bytes = readFile(candidate);
     BCRYPT_ALG_HANDLE sha{};
     CHECK(BCryptOpenAlgorithmProvider(&sha, BCRYPT_SHA256_ALGORITHM, nullptr, 0) >= 0);
@@ -44,10 +51,12 @@ static void installTest(const fs::path& data, std::wstring_view scenario) {
     } else {
         CHECK(code == 0 && !fs::exists(candidate));
         const auto done = dir / L"result.txt";
-        for (int i = 0; i < 400 && !fs::exists(done); ++i) Sleep(25);
+        for (int i = 0; i < 1000 && !fs::exists(done); ++i) Sleep(25);
         CHECK(fs::exists(done));
-        CHECK(readFile(done) == (scenario == L"rollback" ? "restored" : "updated"));
-        CHECK(readFile(target) == (scenario == L"rollback" ? readFile(before) : bytes));
+        const bool success = scenario==L"success";
+        CHECK(readFile(done) == (success ? "updated" : "restored"));
+        CHECK(readFile(target) == (success ? bytes : readFile(before)));
+        if (scenario==L"database") CHECK(readFile(db)=="synthetic incompatible database");
     }
     for (const auto& entry : fs::directory_iterator(dir))
         CHECK(entry.path().filename().native().find(L".copipop-update-") != 0);
@@ -100,6 +109,30 @@ void updateTests(const fs::path& root, bool live) {
     auto release = *parsed;
     release.downloadUrl = L"https://example.org/CopiPop.exe";
     CHECK(!safeDownloadUrl(release) && downloadUpdate(release).empty());
+    const auto dbRoot = root/L"probe";
+    const auto data = dbRoot/L"ClipNestData";
+    const auto dbPath = data/L"clipnest.sqlite3";
+    CHECK(checkUpgradeDatabase(dbRoot));
+    CHECK(fs::create_directories(data) && !checkUpgradeDatabase(dbRoot));
+    { Store store(data); CHECK(store.open()); }
+    const auto before = readFile(dbPath);
+    CHECK(checkUpgradeDatabase(dbRoot) && readFile(dbPath)==before);
+    const auto change = [&](const char* sql) {
+        sqlite3* database = nullptr;
+        CHECK(sqlite3_open_v2(dbPath.u8string().c_str(), &database, SQLITE_OPEN_READWRITE,nullptr)==SQLITE_OK);
+        CHECK(storage::execute(database,sql));
+        CHECK(sqlite3_close(database)==SQLITE_OK);
+    };
+    change("PRAGMA user_version=9999");
+    CHECK(!checkUpgradeDatabase(dbRoot));
+    { Store future(data); CHECK(!future.open()); }
+    change("PRAGMA user_version=0;INSERT INTO favorite_notes(clip_id) VALUES(9999)");
+    CHECK(!checkUpgradeDatabase(dbRoot));
+    change("DELETE FROM favorite_notes;ALTER TABLE favorite_names RENAME COLUMN filename TO incompatible");
+    CHECK(!checkUpgradeDatabase(dbRoot));
+    installTest(root, L"database");
+    installTest(root, L"no-confirm");
+    installTest(root, L"delayed");
     installTest(root, L"digest");
     installTest(root, L"success");
     installTest(root, L"rollback");
