@@ -1,6 +1,7 @@
 #pragma once
 
 #include "model.h"
+#include "privacy.h"
 
 #include <windows.h>
 #include <cstddef>
@@ -14,7 +15,9 @@ enum class CaptureResult { Busy, Ignored, Captured, Excluded };
 bool validClipboardPart(Format format, const uint8_t* bytes, size_t count);
 
 CaptureResult readClipboard(HWND owner, Clip& clip, Payload& payload, bool includeOwned = false,
-                            DWORD* sequence = nullptr);
+                            DWORD* sequence = nullptr, const PrivacyPolicy* privacy = nullptr);
+void preservePrivacy(const Payload& from, Payload& to);
+void restrictClipboard(Payload& data);
 enum class ClipboardWrite { Written, Busy, Changed, Invalid, Failed };
 enum class OutputIssue { None, Empty, Unsupported, MissingFile, InaccessibleFile };
 OutputIssue checkOutput(const Payload& payload);

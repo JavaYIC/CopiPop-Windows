@@ -38,6 +38,7 @@ struct ClipboardFormats {
     UINT png = RegisterClipboardFormatW(L"PNG");
     UINT own = RegisterClipboardFormatW(L"ClipNest.PersistentClipboard.1");
     UINT excluded = RegisterClipboardFormatW(L"ExcludeClipboardContentFromMonitorProcessing");
+    UINT cloud = RegisterClipboardFormatW(L"CanUploadToCloudClipboard");
     UINT history = RegisterClipboardFormatW(L"CanIncludeInClipboardHistory");
     UINT dropEffect = RegisterClipboardFormatW(CFSTR_PREFERREDDROPEFFECT);
 };
@@ -50,11 +51,10 @@ const ClipboardFormats& formats()
 
 // Windows clipboard privacy markers apply before reading any of the content,
 // including an explicit request to store the current clipboard in a slot.
-bool excludedFromHistory() {
-    const auto& fmt = formats();
-    if (!fmt.excluded || !fmt.history || IsClipboardFormatAvailable(fmt.excluded)) return true;
-    if (!IsClipboardFormatAvailable(fmt.history)) return false;
-    const auto handle = static_cast<HGLOBAL>(GetClipboardData(fmt.history));
+bool denies(DWORD format) {
+    if (!format) return true;
+    if (!IsClipboardFormatAvailable(format)) return false;
+    const auto handle = static_cast<HGLOBAL>(GetClipboardData(format));
     if (!handle || GlobalSize(handle) < sizeof(DWORD)) return true;
     const auto value = GlobalLock(handle);
     if (!value) return true;
@@ -62,6 +62,10 @@ bool excludedFromHistory() {
     std::memcpy(&include, value, sizeof include);
     GlobalUnlock(handle);
     return include != 1;
+}
+
+bool excludedFromHistory() {
+    return !formats().excluded || IsClipboardFormatAvailable(formats().excluded) || denies(formats().history);
 }
 
 UINT windowsFormat(Format format)
@@ -74,6 +78,8 @@ UINT windowsFormat(Format format)
     case Format::DibV5:   return CF_DIBV5;
     case Format::Png:     return formats().png;
     case Format::Files:   return CF_HDROP;
+    case Format::NoCloud: return formats().cloud;
+    case Format::NoHistory: return formats().history;
     }
     return 0;
 }
@@ -584,6 +590,9 @@ bool conflictingPasteKeys()
 bool validClipboardPart(Format format, const uint8_t* bytes, size_t count) {
     if (!bytes || !count || count > maxPayloadBytes) return false;
     switch (format) {
+    case Format::NoCloud:
+    case Format::NoHistory:
+        return count == sizeof(DWORD) && !bytes[0] && !bytes[1] && !bytes[2] && !bytes[3];
     case Format::Unicode: {
         // Serialized payloads are not necessarily wchar_t-aligned.
         if (count % sizeof(wchar_t)) return false;
@@ -628,11 +637,13 @@ bool validClipboardPart(Format format, const uint8_t* bytes, size_t count) {
     return false;
 }
 
-CaptureResult readClipboard(HWND owner, Clip& clip, Payload& payload, bool includeOwned, DWORD* sequence)
+CaptureResult readClipboard(HWND owner, Clip& clip, Payload& payload, bool includeOwned, DWORD* sequence, const PrivacyPolicy* privacy)
 {
+    if (privacy && !privacy->active()) return CaptureResult::Excluded;
     Payload result;
     size_t available = maxPayloadBytes;
-    HWND source = nullptr;
+    std::wstring source;
+    bool localOnly = false;
     bool files = false;
     bool rich = false;
     bool image = false;
@@ -643,8 +654,10 @@ CaptureResult readClipboard(HWND owner, Clip& clip, Payload& payload, bool inclu
         if (excludedFromHistory()) return CaptureResult::Excluded;
         if (!includeOwned && formats().own && IsClipboardFormatAvailable(formats().own))
             return CaptureResult::Ignored;
-        source = GetClipboardOwner();
-        if (!source) source = GetForegroundWindow();
+        const auto ownerWindow = GetClipboardOwner();
+        source = applicationName(ownerWindow ? ownerWindow : GetForegroundWindow());
+        if (privacy && privacy->blocks(ownerWindow ? source : std::wstring{})) return CaptureResult::Excluded;
+        localOnly = denies(formats().cloud);
         copyFormat(result, Format::Unicode, available);
         files = copyFormat(result, Format::Files, available);
         const bool html = copyFormat(result, Format::Html, available);
@@ -669,13 +682,27 @@ CaptureResult readClipboard(HWND owner, Clip& clip, Payload& payload, bool inclu
         if (metadata.text[end - 1] >= 0xD800 && metadata.text[end - 1] <= 0xDBFF) --end;
         metadata.text.resize(end);
     }
-    metadata.source = applicationName(source);
+    if (localOnly) {
+        if (available < sizeof(DWORD)) return CaptureResult::Excluded;
+        result.push_back({Format::NoCloud, std::vector<uint8_t>(sizeof(DWORD))});
+    }
+    metadata.source = std::move(source);
     metadata.title = displayTitle(metadata);
     metadata.copied = std::chrono::duration_cast<std::chrono::seconds>(
         std::chrono::system_clock::now().time_since_epoch()).count();
     clip = std::move(metadata);
     payload = std::move(result);
     return CaptureResult::Captured;
+}
+
+void preservePrivacy(const Payload& from, Payload& to) {
+    for (auto type : {Format::NoCloud, Format::NoHistory})
+        if (findPart(from, type) && !findPart(to, type)) to.push_back({type, std::vector<uint8_t>(sizeof(DWORD))});
+}
+
+void restrictClipboard(Payload& data) {
+    for (auto type : {Format::NoCloud, Format::NoHistory})
+        if (!findPart(data, type)) data.push_back({type, std::vector<uint8_t>(sizeof(DWORD))});
 }
 
 OutputIssue checkOutput(const Payload& payload)
@@ -703,7 +730,9 @@ OutputIssue checkOutput(const Payload& payload)
             start = end + 2;
         }
     }
-    if (payload.size() == 1 && payload.front().format == Format::Unicode && plainText(payload).empty())
+    if (std::all_of(payload.begin(), payload.end(), [](const Part& part) {
+            return part.format == Format::Unicode || part.format == Format::NoCloud || part.format == Format::NoHistory;
+        }) && plainText(payload).empty())
         return OutputIssue::Empty;
     return OutputIssue::None;
 }
@@ -711,9 +740,10 @@ OutputIssue checkOutput(const Payload& payload)
 ClipboardWrite writeClipboardChecked(HWND owner, const Payload& payload, DWORD expectedSequence, DWORD& written)
 {
     written = 0;
-    if (!owner || payload.empty() || payload.size() > 7) return ClipboardWrite::Invalid;
-    std::array<GlobalPart, 7> prepared{};
-    std::array<bool, 7> seen{};
+    constexpr size_t formatsCount = static_cast<size_t>(Format::NoHistory) + 1;
+    if (!owner || payload.empty() || payload.size() > formatsCount) return ClipboardWrite::Invalid;
+    std::array<GlobalPart, formatsCount> prepared{};
+    std::array<bool, formatsCount> seen{};
     size_t total = 0;
     size_t count = 0;
     for (const auto& part : payload) {
@@ -727,6 +757,8 @@ ClipboardWrite writeClipboardChecked(HWND owner, const Payload& payload, DWORD e
         ++count;
     }
 
+    if (count == size_t(seen[static_cast<size_t>(Format::NoCloud)]) + seen[static_cast<size_t>(Format::NoHistory)])
+        return ClipboardWrite::Invalid;
     GlobalPart marker;
     GlobalPart dropEffect;
     const BYTE markerValue = 1;
@@ -740,10 +772,16 @@ ClipboardWrite writeClipboardChecked(HWND owner, const Payload& payload, DWORD e
         if (!lock) return ClipboardWrite::Busy;
         if (expectedSequence && GetClipboardSequenceNumber() != expectedSequence) return ClipboardWrite::Changed;
         if (!EmptyClipboard()) return ClipboardWrite::Failed;
+        // Install denials first. If Windows rejects a marker, never transfer
+        // the content without the producer's restriction.
+        const auto denial = [&](size_t i) {
+            return payload[i].format == Format::NoCloud || payload[i].format == Format::NoHistory;
+        };
+        for (size_t i = 0; i < count; ++i)
+            if (denial(i) && !prepared[i].transfer()) return ClipboardWrite::Failed;
         bool all = true;
-        for (size_t index = 0; index < count; ++index) {
-            if (!prepared[index].transfer()) all = false;
-        }
+        for (size_t i = 0; i < count; ++i)
+            if (!denial(i) && !prepared[i].transfer()) all = false;
         if (files && !dropEffect.transfer()) all = false;
         if (!marker.transfer() || !all) return ClipboardWrite::Failed;
     }

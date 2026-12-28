@@ -2510,8 +2510,13 @@ bool App::payloadFor(uint64_t id, bool plain, Payload& payload, bool queued) {
         if (templateText) {
             auto expanded = expandSnippet(text);
             if (expanded.empty()) return fail(L"短语内容为空，未写入剪贴板。");
-            if (plain || expanded != text) payload = makeTextPayload(expanded);
-        } else payload = makeTextPayload(text);
+            if (!plain && expanded == text) return true;
+            text = std::move(expanded);
+        }
+        auto converted = makeTextPayload(text);
+        if (converted.empty()) return fail(L"文本过长，无法完整复制。");
+        preservePrivacy(payload, converted);
+        payload = std::move(converted);
     }
     switch (checkOutput(payload)) {
     case OutputIssue::Empty: return fail(L"内容为空，未写入剪贴板。");
@@ -2618,9 +2623,11 @@ void App::pasteSelection(bool plain, bool merge) {
     if (ids.empty()) return;
     if (ids.size() > 1 || merge) {
         std::wstring combined;
+        Payload restrictions;
         for (const auto id : ids) {
             Payload payload;
             if (!payloadFor(id, true, payload)) return;
+            preservePrivacy(payload, restrictions);
             auto text = plainText(payload);
             if (combined.size() + text.size() > 15 * 1024 * 1024) {
                 status(L"合并后的内容过大，请减少所选条目。", true);
@@ -2629,7 +2636,9 @@ void App::pasteSelection(bool plain, bool merge) {
             if (!combined.empty()) combined += L"\r\n";
             combined += text;
         }
-        publish(makeTextPayload(combined), observed, previous_);
+        auto merged = makeTextPayload(combined);
+        preservePrivacy(restrictions, merged);
+        publish(std::move(merged), observed, previous_);
         return;
     }
     Payload payload;

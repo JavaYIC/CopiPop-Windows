@@ -115,6 +115,19 @@ void clipboardTests() {
     CHECK(put(formats().history, makeGlobal(&flag, sizeof flag)));
     CHECK(capture() == CaptureResult::Captured && clip.kind == Kind::Text);
     CHECK(plainText(payload) == L"不留历史" && contentRequests == 1);
+    seedClipboard(L"local only");
+    flag = 0;
+    CHECK(put(formats().cloud, makeGlobal(&flag, sizeof flag)));
+    CHECK(capture() == CaptureResult::Captured && payload.size() == 2 && payload.back().format == Format::NoCloud);
+    auto converted = makeTextPayload(L"converted");
+    preservePrivacy(payload, converted);
+    CHECK(writeClipboard(owner, converted) && denies(formats().cloud));
+    CHECK(capture(true) == CaptureResult::Captured && plainText(payload) == L"converted");
+    restrictClipboard(converted);
+    CHECK(writeClipboard(owner, converted) && capture(true) == CaptureResult::Excluded);
+    rejectFormat = formats().cloud;
+    CHECK(!writeClipboard(owner, converted) && !available(CF_UNICODETEXT));
+    rejectFormat = 0;
     const auto checkKind = [&](std::wstring_view body, Kind kind) {
         seedClipboard(body);
         CHECK(capture() == CaptureResult::Captured && clip.kind == kind && plainText(payload) == body);

@@ -1,4 +1,5 @@
 #include "favorites.h"
+#include "privacy.h"
 #include "clipboard.h"
 #include <wincodec.h>
 #include <wrl/client.h>
@@ -164,7 +165,7 @@ std::wstring noteBody(const Clip& clip, const Payload& payload) {
     return text;
 }
 std::wstring noteFileName(std::wstring_view title, size_t directoryLength, unsigned occurrence) {
-    std::wstring stem(title);
+    std::wstring stem = sensitiveText(title) ? L"隐私内容" : std::wstring(title);
     std::wstring lower(stem);
     if (!lower.empty()) CharLowerBuffW(lower.data(), static_cast<DWORD>(lower.size()));
     // Titles can be generated directly from a copied credential. Never use

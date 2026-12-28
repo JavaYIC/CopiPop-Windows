@@ -663,6 +663,26 @@ static void bulkRecovery(const fs::path& root) {
 }
 
 void storageTests(const fs::path& root) {
+    {
+        const auto folder = root / L"privacy";
+        PrivacyPolicy policy;
+        CHECK(parseExclusions(L"Editor.exe, EDITOR.EXE;  My App.exe",policy.excluded));
+        CHECK(policy.blocks(L"editor.exe") && policy.blocks(L"my APP.exe") && policy.blocks(L""));
+        CHECK(!policy.blocks(L"noteditor.exe") && !parseExclusions(L"*.exe",policy.excluded));
+        CHECK(sensitiveText(L"例子 密码：示例") && sensitiveText(std::wstring(4093,L' ') + L"验证码 1234"));
+        CHECK(sensitiveText(L" 123456 ") && !sensitiveText(L"今天 2026-12-28"));
+        CHECK(noteFileName(L"password=example", 40, 1).find(L"example") == std::wstring::npos);
+        Store db(folder);
+        CHECK(db.open());
+        auto value = makeTextPayload(L"before");
+        value.push_back({Format::NoCloud,{0,0,0,0}});
+        CHECK(db.add(note(L"test", L"before"), value));
+        CHECK(db.replace(lookup(db,1),makeTextPayload(L"before"),false));
+        Payload copy;
+        CHECK(db.load(1,copy) && copy.size()==2 && copy.back().format==Format::NoCloud);
+        restrictClipboard(copy);
+        CHECK(!db.add(note(L"private",L"before"),copy));
+    }
     noteChanges(root / L"changes");
     writerQueue(root / L"writer");
     longBody(root / L"long");

@@ -81,7 +81,7 @@ void append(std::vector<uint8_t>& output, T value) {
     output.insert(output.end(), data, data + sizeof(value));
 }
 
-constexpr size_t FormatCount = static_cast<size_t>(Format::Files) + 1;
+constexpr size_t FormatCount = static_cast<size_t>(Format::NoCloud) + 1;
 
 bool validPart(size_t format, size_t length, std::array<bool, FormatCount>& used) {
     if (format >= FormatCount || used[format] || length == 0 || length > MaxPayload) return false;
@@ -90,7 +90,7 @@ bool validPart(size_t format, size_t length, std::array<bool, FormatCount>& used
 }
 
 std::vector<uint8_t> encodePayload(const Payload& payload) {
-    if (payload.empty() || payload.size() > FormatCount) return {};
+    if (payload.empty() || payload.size() > FormatCount || (payload.size() == 1 && payload.front().format == Format::NoCloud)) return {};
     size_t total = sizeof(uint8_t) + payload.size() * (sizeof(uint8_t) + sizeof(uint32_t));
     std::array<bool, FormatCount> used{};
     for (const auto& part : payload) {
@@ -131,7 +131,7 @@ bool decodePayload(const uint8_t* data, size_t size, Payload* output) {
         data += length;
         size -= length;
     }
-    if (size != 0) return false;
+    if (size != 0 || (count == 1 && used[static_cast<size_t>(Format::NoCloud)])) return false;
     if (output) *output = std::move(decoded);
     return true;
 }
@@ -1203,6 +1203,16 @@ bool Store::replaceRow(const Clip& clip, const std::vector<uint8_t>& encoded, bo
     const auto id = static_cast<int64_t>(clip.id);
     int64_t original = 0;
     if (!saveVersion(clip.id)) return false;
+    Payload previous;
+    if (readPayload(clip.id, previous) != PayloadRead::Loaded) return false;
+    std::vector<uint8_t> restricted;
+    if (std::any_of(previous.begin(), previous.end(), [](const Part& p) { return p.format == Format::NoCloud; })) {
+        Payload next;
+        if (!decodePayload(encoded.data(), encoded.size(), &next)) return false;
+        preservePrivacy(previous, next);
+        restricted = encodePayload(next);
+        if (restricted.empty()) return false;
+    }
     if (preserveRich) {
         // Copy the original formats atomically. The edited row keeps its ID, pins and shortcut bindings.
         Statement backup(db_, "INSERT INTO clips(copied,kind,pinned,title,preview,source,group_name,tags,keyword,payload) "
@@ -1215,7 +1225,7 @@ bool Store::replaceRow(const Clip& clip, const std::vector<uint8_t>& encoded, bo
     }
     Statement row(db_, "UPDATE clips SET copied=?,kind=?,pinned=?,title=?,preview=?,source=?,group_name=?,tags=?,"
                        "keyword=?,payload=? WHERE id=?");
-    if (!row || !bindClip(row, clip) || !row.bind(10, encoded) || !row.bind(11, id) ||
+    if (!row || !bindClip(row, clip) || !row.bind(10, restricted.empty() ? encoded : restricted) || !row.bind(11, id) ||
         row.step() != SQLITE_DONE || sqlite3_changes(db_) != 1) return false;
     return !trimHistory || prune(db_, id, original);
 }

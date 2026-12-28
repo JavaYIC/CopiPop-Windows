@@ -1099,7 +1099,9 @@ struct AppTests {
         CHECK(RegisterHotKey(nullptr, 94, mods, VK_F17));
         CHECK(UnregisterHotKey(nullptr, 94));
         CHECK(app.applyOpenKeys({second, first}).empty());
-        CHECK(RegisterHotKey(window, backKey.id(), backKey.modifiers | MOD_NOREPEAT, backKey.key));
+        // A running portable build already owns the real B chord. Exercise
+        // registration transfer by ID with a spare test key on this desktop.
+        CHECK(RegisterHotKey(window, backKey.id(), backKey.modifiers | MOD_NOREPEAT, VK_F21));
         app.backRegistered_ = true;
         app.listen_ = true;
         CHECK(app.applyOpenKeys({second, backKey}).empty() && !app.backRegistered_);
