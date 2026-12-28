@@ -89,6 +89,30 @@ struct AppTests {
         std::printf("n=%d chars=%d open=%.2fms private=%.1fMiB working=%.1fMiB write50=%.2fms list50=%.2fms"
             " wheel300=%.2fms filterUI=%.2fms filterAll=%.2fms\n", count, chars, open, mem.PrivateUsage / 1048576.0,
             mem.WorkingSetSize / 1048576.0, writes[8], ui[8], wheels, initial, ms(search));
+        SetWindowTextW(app.search_, L"");
+        CHECK(app.syncNotes(true));
+        app.watchNotes();
+        std::vector<double> reopen, frames;
+        for (int i = 0; i < 11; ++i) {
+            ShowWindow(window, SW_HIDE);
+            const auto beginOpen = Clock::now();
+            SendMessageW(window, WM_HOTKEY, app.openKeys_[0].id(), 0);
+            RedrawWindow(window, nullptr, nullptr, RDW_UPDATENOW | RDW_ALLCHILDREN);
+            const auto elapsed = ms(beginOpen);
+            CHECK(IsWindowVisible(window) && app.visible_.size() == static_cast<size_t>(count));
+            if (i) reopen.push_back(elapsed);
+        }
+        for (int i = 0; i < 101; ++i) {
+            const auto frame = Clock::now();
+            SendMessageW(app.list_, WM_MOUSEWHEEL, MAKEWPARAM(0, i % 40 < 20 ? -480 : 480), 0);
+            RedrawWindow(app.list_, nullptr, nullptr, RDW_UPDATENOW | RDW_INVALIDATE);
+            GdiFlush();
+            if (i) frames.push_back(ms(frame));
+        }
+        std::sort(reopen.begin(), reopen.end());
+        std::sort(frames.begin(), frames.end());
+        std::printf("n=%d hotkey50=%.2fms scrollPaint50=%.2fms scrollPaint95=%.2fms\n",
+            count, reopen[5], frames[49], frames[94]);
         DestroyWindow(window);
     }
 };
