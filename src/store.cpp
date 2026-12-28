@@ -1270,7 +1270,9 @@ bool Store::eraseMany(const std::vector<uint64_t>& ids) {
                 !files.remove(path, *clip, previous) || !detachFavorite(id, true)) return false;
             continue;
         }
-        Statement hide(db_, "UPDATE favorite_trash SET hidden=1 WHERE clip_id=?");
+        // Bindings can change while a removed favorite remains in History.
+        Statement hide(db_, "UPDATE favorite_trash SET hidden=1,slots=coalesce("
+                            "(SELECT sum(1 << slot) FROM shortcuts WHERE clip_id=?1),0) WHERE clip_id=?1");
         if (!hide || !hide.bind(1, static_cast<int64_t>(id)) || hide.step() != SQLITE_DONE) return false;
         if (sqlite3_changes(db_)) {
             Statement clear(db_, "DELETE FROM shortcuts WHERE clip_id=?");

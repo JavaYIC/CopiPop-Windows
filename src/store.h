@@ -59,6 +59,7 @@ public:
     // Ordering within Favorites is independent of Clip::pinned (membership).
     std::set<uint64_t> favoritePins() const;
     bool setFavoritePin(uint64_t id, bool enabled);
+    bool toggleFavorite(uint64_t id);
     OpenHotkeys openHotkeys() const;
     bool saveOpenHotkeys(const OpenHotkeys& keys);
     const std::filesystem::path& favoritesFolder() const noexcept { return favorites_; }

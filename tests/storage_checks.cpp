@@ -5,6 +5,7 @@
 #include "../src/history_writer.h"
 #include "../src/note_snapshot.h"
 #include "../src/note_watch.h"
+#include <winsqlite/winsqlite3.h>
 #include <algorithm>
 #include <cstring>
 #include <shellapi.h>
@@ -544,6 +545,49 @@ static void recovery(const fs::path& root) {
     CHECK(db.syncFavorites(changed) && !changed);
 }
 
+static void recoveryLifecycle(const fs::path& path) {
+    {
+        Store db(path);
+        CHECK(db.open());
+        auto original = note(L"before", L"original");
+        original.group = L"folder";
+        CHECK(db.add(original, makeTextPayload(original.text)));
+        CHECK(db.setFavoritePin(1, true) && db.saveShortcut(1, 1));
+        const auto file = db.favoriteFile(1);
+        CHECK(db.toggleFavorite(1) && !fs::exists(file));
+        auto edited = lookup(db, 1);
+        edited.text = L"modified in history";
+        CHECK(db.replace(edited, makeTextPayload(edited.text)));
+        CHECK(db.toggleFavorite(1) && db.favoriteFile(1) == file && db.favoritePins().count(1));
+        CHECK(readFile(file) == "modified in history" && db.recoveryItems().size() == 1);
+        CHECK(db.recoverFavorites(db.recoveryItems()) && readFile(file) == "original");
+        CHECK(db.toggleFavorite(1) && db.saveShortcut(1, 0) && db.saveShortcut(2, 1));
+        CHECK(db.erase(1) && !db.shortcut(2));
+        CHECK(db.recoverFavorites({db.recoveryItems().front()}));
+        CHECK(!db.shortcut(1) && db.shortcut(2) == 1 && db.favoriteFile(1) == file);
+        CHECK(db.erase(1));
+        CHECK(db.add(note(L"visible", L"keep"), makeTextPayload(L"keep")) && db.toggleFavorite(2));
+        CHECK(db.add(note(L"kept", L"recent"), makeTextPayload(L"recent")) && db.erase(3));
+        CHECK(db.add(note(L"still pinned", L"pinned"), makeTextPayload(L"pinned")));
+        auto pinned = lookup(db, 4);
+        pinned.text = L"new pinned";
+        CHECK(db.replace(pinned, makeTextPayload(pinned.text)));
+    }
+    // Advance only the fixtures' timestamps. No system clock changes.
+    sqlite3* raw = nullptr;
+    CHECK(sqlite3_open_v2((path / L"clipnest.sqlite3").u8string().c_str(), &raw, SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK);
+    CHECK(sqlite3_exec(raw, "UPDATE favorite_trash SET removed=strftime('%s','now','-31 days') WHERE clip_id<3;"
+                            "UPDATE favorite_versions SET saved=strftime('%s','now','-31 days');",
+                       nullptr, nullptr, nullptr) == SQLITE_OK);
+    CHECK(sqlite3_close(raw) == SQLITE_OK);
+    Store reopened(path);
+    CHECK(reopened.open() && reopened.items().size() == 2);
+    CHECK(!reopened.find(1) && !reopened.find(3) && lookup(reopened, 2).text == L"keep");
+    CHECK(reopened.recoveryItems().size() == 1 && reopened.recoveryItems().front().clip == 3);
+    CHECK(reopened.recoverFavorites(reopened.recoveryItems()));
+    CHECK(lookup(reopened, 3).pinned && lookup(reopened, 4).text == L"new pinned");
+}
+
 static void bulkRecovery(const fs::path& root) {
     bool changed = false;
     const auto group = root / L"Favorites" / L"bulk";
@@ -591,6 +635,7 @@ void storageTests(const fs::path& root) {
     writerQueue(root / L"writer");
     longBody(root / L"long");
     recovery(root / L"recovery");
+    recoveryLifecycle(root / L"expiration");
     bulkRecovery(root / L"mass");
     newestSource(root / L"sources");
     favoriteView(root / L"favorite-view");

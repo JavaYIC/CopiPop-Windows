@@ -41,6 +41,27 @@ bool Store::setupRecovery() {
         "CREATE INDEX IF NOT EXISTS old_versions ON favorite_versions(clip_id,version);");
 }
 
+bool Store::toggleFavorite(uint64_t id) {
+    const auto* current = find(id);
+    if (!current) return false;
+    if (!current->pinned) {
+        bool archived = false;
+        {
+            Statement saved(db_, "SELECT 1 FROM favorite_trash WHERE clip_id=? AND hidden=0");
+            if (!saved || !saved.bind(1, static_cast<int64_t>(id))) return false;
+            const auto state = saved.step();
+            if (state != SQLITE_DONE && state != SQLITE_ROW) return false;
+            archived = state == SQLITE_ROW;
+        }
+        // Clicking the star again should restore the same group and pin, just
+        // like Undo. An occupied filename is a conflict, never a new sibling.
+        if (archived) return recoverFavorites({RecoveryItem{RecoveryKind::Removed, id, 0, 0, {}, false, {}}});
+    }
+    auto item = *current;
+    item.pinned = !item.pinned;
+    return update(std::move(item));
+}
+
 bool Store::archiveFavorite(uint64_t id, bool erase) {
     Statement save(db_,
         "INSERT INTO favorite_trash SELECT n.clip_id,strftime('%s','now'),n.filename,coalesce(f.identity,''),"
@@ -81,7 +102,8 @@ bool Store::saveVersion(uint64_t id) {
     // Snapshot the actual persisted formats, including RTF/HTML. Bound disk
     // growth independently from the clipboard and protected recovery records.
     if (!run(db_, "INSERT INTO favorite_versions(clip_id,saved,kind,preview,payload) "
-                  "SELECT id,strftime('%s','now'),kind,preview,payload FROM clips WHERE id=? AND pinned=1", id)) return false;
+                  "SELECT id,strftime('%s','now'),kind,preview,payload FROM clips WHERE id=? AND "
+                  "(pinned=1 OR id IN (SELECT clip_id FROM favorite_trash))", id)) return false;
     if (!sqlite3_changes(db_)) return true;
     if (!run(db_, "DELETE FROM favorite_versions WHERE version IN (SELECT version FROM favorite_versions "
                   "WHERE clip_id=? ORDER BY version DESC LIMIT -1 OFFSET 3)", id)) return false;

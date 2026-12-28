@@ -2783,15 +2783,17 @@ void App::doCommand(int command) {
     case pinId: {
         const auto* entry = find(current());
         if (!entry || selectedIds().size() != 1) break;
-        auto update = *entry;
-        update.pinned = !update.pinned;
-        const bool ok = store_.update(update);
+        const auto id = entry->id;
+        const bool pin = !entry->pinned;
+        const bool ok = store_.toggleFavorite(id);
         if (ok) {
-            lastUnpinned_ = update.pinned ? 0 : update.id;
-            rebuildList(update.id);
+            lastUnpinned_ = pin ? 0 : id;
+            rebuildCollections();
+            rebuildList(id);
             focusList();
         }
-        report(ok, update.pinned ? L"已收藏。" : L"已取消收藏，保留 30 天。Ctrl+Z 撤销。", L"无法修改收藏。");
+        report(ok, pin ? L"已收藏。" : L"已取消收藏，保留 30 天。Ctrl+Z 撤销。",
+               L"无法修改收藏。请检查同名文件、外部修改和目录权限。");
         break;
     }
     case eraseId: {
