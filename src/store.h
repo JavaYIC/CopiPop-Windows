@@ -14,7 +14,7 @@ namespace clipnest {
 
 class NoteChanges;
 struct NoteSnapshot;
-enum class PayloadRead { Loaded, Unavailable, Busy };
+enum class PayloadRead { Loaded, Unavailable, Busy, Changed };
 
 struct FavoriteView {
     std::wstring group;
@@ -90,6 +90,8 @@ public:
     bool erase(uint64_t id) { return eraseMany({id}); }
     bool eraseMany(const std::vector<uint64_t>& ids);
     bool load(uint64_t id, Payload& payload) const;
+    // Never substitute unseen Markdown edits for the snapshot shown to the user.
+    PayloadRead outputSnapshot(uint64_t id, Payload& payload) const;
     PayloadRead readPayload(uint64_t id, Payload& payload) const;
     bool exportLibrary(const std::filesystem::path& file) const;
     bool importLibrary(const std::filesystem::path& file);

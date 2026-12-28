@@ -15,6 +15,10 @@ bool validClipboardPart(Format format, const uint8_t* bytes, size_t count);
 
 CaptureResult readClipboard(HWND owner, Clip& clip, Payload& payload, bool includeOwned = false,
                             DWORD* sequence = nullptr);
+enum class ClipboardWrite { Written, Busy, Changed, Invalid, Failed };
+enum class OutputIssue { None, Empty, Unsupported, MissingFile, InaccessibleFile };
+OutputIssue checkOutput(const Payload& payload);
+ClipboardWrite writeClipboardChecked(HWND owner, const Payload& payload, DWORD expectedSequence, DWORD& written);
 bool writeClipboard(HWND owner, const Payload& payload, DWORD expectedSequence = 0);
 Payload makeTextPayload(std::wstring_view text);
 std::wstring plainText(const Payload& payload);

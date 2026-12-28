@@ -1312,6 +1312,25 @@ bool Store::load(uint64_t id, Payload& payload) const {
     return !payload.empty();
 }
 
+PayloadRead Store::outputSnapshot(uint64_t id, Payload& payload) const {
+    payload.clear();
+    const auto* item = find(id);
+    if (!item) return PayloadRead::Unavailable;
+    Payload snapshot;
+    const auto result = readPayload(id, snapshot);
+    if (result != PayloadRead::Loaded) return result;
+    if (item->pinned && isTextNote(*item)) {
+        const auto path = favoriteFile(id);
+        std::wstring body;
+        if (path.empty() || !readNote(path, body)) return PayloadRead::Unavailable;
+        // The file may have been replaced in place, or be in the middle of
+        // a rename. Only the already reviewed database version can leave here.
+        if (body != plainText(snapshot)) return PayloadRead::Changed;
+    }
+    payload = std::move(snapshot);
+    return PayloadRead::Loaded;
+}
+
 PayloadRead Store::readPayload(uint64_t id, Payload& payload) const {
     payload.clear();
     if (!db_) return PayloadRead::Unavailable;

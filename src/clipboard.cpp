@@ -678,9 +678,40 @@ CaptureResult readClipboard(HWND owner, Clip& clip, Payload& payload, bool inclu
     return CaptureResult::Captured;
 }
 
-bool writeClipboard(HWND owner, const Payload& payload, DWORD expectedSequence)
+OutputIssue checkOutput(const Payload& payload)
 {
-    if (!owner || payload.empty() || payload.size() > 7) return false;
+    if (payload.empty()) return OutputIssue::Empty;
+    if (const auto* files = findPart(payload, Format::Files)) {
+        const auto paths = fileList(files->bytes.data(), files->bytes.size());
+        if (paths.empty()) return OutputIssue::Unsupported;
+        for (size_t start = 0; start < paths.size();) {
+            const auto end = paths.find(L"\r\n", start);
+            const auto name = paths.substr(start, end - start);
+            // Do not initiate a connection to a UNC server or mapped share
+            // just to check an untrusted file list on the UI thread.
+            if (name.size() > 2 && name[1] == L':' && (name[2] == L'\\' || name[2] == L'/')) {
+                const auto drive = name.substr(0, 2) + L"\\";
+                const auto type = GetDriveTypeW(drive.c_str());
+                if (type == DRIVE_NO_ROOT_DIR) return OutputIssue::MissingFile;
+                if (type != DRIVE_REMOTE && GetFileAttributesW(name.c_str()) == INVALID_FILE_ATTRIBUTES) {
+                    const auto error = GetLastError();
+                    return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND ?
+                        OutputIssue::MissingFile : OutputIssue::InaccessibleFile;
+                }
+            }
+            if (end == std::wstring::npos) break;
+            start = end + 2;
+        }
+    }
+    if (payload.size() == 1 && payload.front().format == Format::Unicode && plainText(payload).empty())
+        return OutputIssue::Empty;
+    return OutputIssue::None;
+}
+
+ClipboardWrite writeClipboardChecked(HWND owner, const Payload& payload, DWORD expectedSequence, DWORD& written)
+{
+    written = 0;
+    if (!owner || payload.empty() || payload.size() > 7) return ClipboardWrite::Invalid;
     std::array<GlobalPart, 7> prepared{};
     std::array<bool, 7> seen{};
     size_t total = 0;
@@ -688,8 +719,9 @@ bool writeClipboard(HWND owner, const Payload& payload, DWORD expectedSequence)
     for (const auto& part : payload) {
         const auto format = static_cast<size_t>(part.format);
         if (format >= seen.size() || seen[format] || part.bytes.size() > maxPayloadBytes - total ||
-            !validClipboardPart(part.format, part.bytes.data(), part.bytes.size()) ||
-            !prepared[count].prepare(windowsFormat(part.format), part.bytes.data(), part.bytes.size())) return false;
+            !validClipboardPart(part.format, part.bytes.data(), part.bytes.size())) return ClipboardWrite::Invalid;
+        if (!prepared[count].prepare(windowsFormat(part.format), part.bytes.data(), part.bytes.size()))
+            return ClipboardWrite::Failed;
         seen[format] = true;
         total += part.bytes.size();
         ++count;
@@ -701,17 +733,31 @@ bool writeClipboard(HWND owner, const Payload& payload, DWORD expectedSequence)
     const DWORD copyEffect = DROPEFFECT_COPY;
     const bool files = findPart(payload, Format::Files) != nullptr;
     if (!marker.prepare(formats().own, &markerValue, sizeof(markerValue)) ||
-        (files && !dropEffect.prepare(formats().dropEffect, &copyEffect, sizeof(copyEffect)))) return false;
+        (files && !dropEffect.prepare(formats().dropEffect, &copyEffect, sizeof(copyEffect)))) return ClipboardWrite::Failed;
 
-    OpenClipboardScope lock(owner);
-    if (!lock || (expectedSequence && GetClipboardSequenceNumber() != expectedSequence) || !EmptyClipboard())
-        return false;
-    bool all = true;
-    for (size_t index = 0; index < count; ++index) {
-        if (!prepared[index].transfer()) all = false;
+    {
+        OpenClipboardScope lock(owner);
+        if (!lock) return ClipboardWrite::Busy;
+        if (expectedSequence && GetClipboardSequenceNumber() != expectedSequence) return ClipboardWrite::Changed;
+        if (!EmptyClipboard()) return ClipboardWrite::Failed;
+        bool all = true;
+        for (size_t index = 0; index < count; ++index) {
+            if (!prepared[index].transfer()) all = false;
+        }
+        if (files && !dropEffect.transfer()) all = false;
+        if (!marker.transfer() || !all) return ClipboardWrite::Failed;
     }
-    if (files && !dropEffect.transfer()) all = false;
-    return marker.transfer() && all;
+    // On Windows the final sequence can be assigned at CloseClipboard.
+    // A competing writer can win the interval immediately after it.
+    written = GetClipboardSequenceNumber();
+    if (GetClipboardOwner() != owner) return ClipboardWrite::Changed;
+    return ClipboardWrite::Written;
+}
+
+bool writeClipboard(HWND owner, const Payload& payload, DWORD expectedSequence)
+{
+    DWORD written = 0;
+    return writeClipboardChecked(owner, payload, expectedSequence, written) == ClipboardWrite::Written;
 }
 
 Payload makeTextPayload(std::wstring_view text)

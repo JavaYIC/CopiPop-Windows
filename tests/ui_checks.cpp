@@ -298,6 +298,17 @@ struct AppTests {
         CHECK(ready() && app.visible_.size() == 1);
         const auto id = app.current();
         CHECK(id && app.find(id)->text == L"first");
+        qa::seedClipboard(L"original clipboard");
+        qa::writeFile(file, "next version");
+        app.copyClip(id, false);
+        CHECK(qa::copiedText() == L"original clipboard" && app.feedbackProblem_);
+        CHECK(app.find(id)->text == L"next version" && app.feedbackText_.find(L"核对预览") != std::wstring::npos);
+        app.copyClip(id, false);
+        CHECK(qa::copiedText() == L"next version");
+        qa::writeFile(file, "");
+        CHECK(app.syncNotes(true));
+        app.copyClip(id, false);
+        CHECK(qa::copiedText() == L"next version" && app.feedbackText_.find(L"为空") != std::wstring::npos);
         qa::writeFile(file, "during scan");
         app.syncNotes(false);
         qa::writeFile(file, "last version");

@@ -377,7 +377,8 @@ private:
     void publish(Payload payload, HWND target, bool hideAfterCopy, uint64_t queued = 0);
     void advanceQueue(uint64_t queued);
     void cancelPaste();
-    bool payloadFor(uint64_t id, bool plain, Payload& payload) const;
+    bool payloadFor(uint64_t id, bool plain, Payload& payload, bool queued = false);
+    void outputStatus(std::wstring text, bool problem, bool queued = false);
     void finishPaste();
     void bindCurrent(unsigned slot);
     void pasteSlot(unsigned slot);
@@ -2314,28 +2315,54 @@ void App::edit(bool create, bool markdown) {
     status(preserveRich ? L"已保存，原富文本保留在历史中。" : L"已保存。");
 }
 
-bool App::payloadFor(uint64_t id, bool plain, Payload& payload) const {
-    if (!store_.load(id, payload)) return false;
+void App::outputStatus(std::wstring text, bool problem, bool queued) {
+    if (queued && queuePosition_ < queue_.size()) {
+        text = L"队列 " + std::to_wstring(queuePosition_ + 1) + L"/" + std::to_wstring(queue_.size()) +
+               (problem ? L" 等待重试 · " : L" · ") + text;
+    }
+    status(std::move(text), problem);
+}
+
+bool App::payloadFor(uint64_t id, bool plain, Payload& payload, bool queued) {
+    const auto fail = [&](const wchar_t* reason) {
+        payload.clear();
+        outputStatus(reason, true, queued);
+        return false;
+    };
     const auto* item = find(id);
-    if (!item) return false;
+    if (!item) return fail(queued ? L"记录已移除，可在队列菜单跳过。" : L"记录已移除，请重新选择。");
+    const auto read = store_.outputSnapshot(id, payload);
+    if (read == PayloadRead::Changed) {
+        // A synchronous refresh can invalidate item and the visible row.
+        syncNotes(true);
+        return fail(L"收藏文件已变更，请核对预览后重试。");
+    }
+    if (read == PayloadRead::Busy) return fail(L"记录正在保存，请稍后重试。");
+    if (read != PayloadRead::Loaded)
+        return fail(item->pinned ? L"暂时无法读取收藏，请检查文件或同步状态。" : L"暂时无法读取记录，请重试。");
     const bool templateText = (!item->keyword.empty() || item->source == manualSource) &&
         item->kind != Kind::Image && item->kind != Kind::Files;
     if (plain || templateText) {
         auto text = plainText(payload);
-        if (text.empty()) return false;
-        auto expanded = templateText ? expandSnippet(text) : text;
-        if (expanded.empty()) return false;
-        if (plain || expanded != text) payload = makeTextPayload(expanded);
+        if (text.empty() && checkOutput(payload) != OutputIssue::Empty) return fail(L"该格式不支持纯文本输出。");
+        if (templateText) {
+            auto expanded = expandSnippet(text);
+            if (expanded.empty()) return fail(L"短语内容为空，未写入剪贴板。");
+            if (plain || expanded != text) payload = makeTextPayload(expanded);
+        } else payload = makeTextPayload(text);
     }
-    return !payload.empty();
+    switch (checkOutput(payload)) {
+    case OutputIssue::Empty: return fail(L"内容为空，未写入剪贴板。");
+    case OutputIssue::MissingFile: return fail(L"原文件已移走或删除。可按 Ctrl+Enter 使用路径。");
+    case OutputIssue::InaccessibleFile: return fail(L"无法访问原文件，请检查设备和权限。");
+    case OutputIssue::Unsupported: return fail(L"该格式不支持输出。");
+    default: return true;
+    }
 }
 
 void App::copyClip(uint64_t id, bool hideAfterCopy) {
     Payload payload;
-    if (!payloadFor(id, false, payload)) {
-        status(L"无法读取选中的剪贴。", true);
-        return;
-    }
+    if (!payloadFor(id, false, payload)) return;
     publish(std::move(payload), nullptr, hideAfterCopy);
 }
 
@@ -2416,10 +2443,7 @@ void App::pasteSelection(bool plain, bool merge) {
         std::wstring combined;
         for (const auto id : ids) {
             Payload payload;
-            if (!payloadFor(id, true, payload)) {
-                status(L"只能合并文字。图片和文件请用队列。", true);
-                return;
-            }
+            if (!payloadFor(id, true, payload)) return;
             auto text = plainText(payload);
             if (combined.size() + text.size() > 15 * 1024 * 1024) {
                 status(L"合并后的内容过大，请减少所选条目。", true);
@@ -2433,7 +2457,6 @@ void App::pasteSelection(bool plain, bool merge) {
     }
     Payload payload;
     if (payloadFor(ids.front(), plain, payload)) publish(std::move(payload), previous_, false);
-    else status(plain ? L"这一条没有纯文本版本。" : L"无法读取选中的剪贴。", true);
 }
 
 void App::bindCurrent(unsigned slot) {
@@ -2463,8 +2486,8 @@ void App::bindCurrent(unsigned slot) {
 void App::pasteSlot(unsigned slot) {
     Payload payload;
     const auto id = store_.shortcut(slot);
-    if (id && payloadFor(id, false, payload)) publish(std::move(payload), previous_, false);
-    else status(L"该快捷槽位还没有内容。", true);
+    if (!id) outputStatus(L"该快捷槽位还没有内容。", true);
+    else if (payloadFor(id, false, payload)) publish(std::move(payload), previous_, false);
 }
 
 void App::pasteQueue() {
@@ -2473,8 +2496,7 @@ void App::pasteQueue() {
         const auto id = queue_[queuePosition_];
         if (!find(id)) { ++queuePosition_; continue; }
         Payload payload;
-        if (payloadFor(id, false, payload)) publish(std::move(payload), previous_, false, id);
-        else status(L"暂时无法读取队列条目，请重试。", true);
+        if (payloadFor(id, false, payload, true)) publish(std::move(payload), previous_, false, id);
         return;
     }
     status(L"没有待粘贴的队列条目。");
@@ -3117,7 +3139,6 @@ bool App::handleInput(const MSG& message) {
                     if (!item || item->keyword.empty() || fold(item->keyword) != query) continue;
                     Payload payload;
                     if (payloadFor(row.id, false, payload)) publish(std::move(payload), previous_, false);
-                    else status(L"无法读取该短语。", true);
                     return true;
                 }
             }

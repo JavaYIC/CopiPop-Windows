@@ -14,16 +14,24 @@ static bool open = false;
 bool clipboardBusy = false;
 DWORD sequence = 1;
 static unsigned contentRequests = 0;
-static BOOL begin(HWND) { return !clipboardBusy && !open && (open = true); }
+static HWND openedBy{}, ownedBy{};
+static bool contested = false;
+static UINT rejectFormat = 0;
+static BOOL begin(HWND owner) {
+    if (clipboardBusy || open) return FALSE;
+    openedBy = owner;
+    return open = true;
+}
 static BOOL end() { open = false; return TRUE; }
 static BOOL clear() {
+    ownedBy = openedBy;
     for (const auto& item : memory) GlobalFree(item.second);
     memory.clear();
     ++sequence;
     return TRUE;
 }
 static HANDLE put(UINT type, HANDLE data) {
-    if (!type || !data) return nullptr;
+    if (!type || !data || type == rejectFormat) return nullptr;
     if (memory.count(type)) GlobalFree(memory[type]);
     memory[type] = static_cast<HGLOBAL>(data);
     ++sequence;
@@ -37,7 +45,7 @@ static HANDLE get(UINT type) {
 }
 #define OpenClipboard qa::begin
 #define CloseClipboard qa::end
-#define GetClipboardOwner() nullptr
+#define GetClipboardOwner() (qa::contested ? nullptr : qa::ownedBy)
 #define GetClipboardData qa::get
 #define SetClipboardData qa::put
 #define EmptyClipboard qa::clear
@@ -126,6 +134,32 @@ void clipboardTests() {
     checkKind(std::wstring(16383, L'中') + L"📌测试", Kind::Text);
     CHECK(clip.text.size() == 16383 && !IS_HIGH_SURROGATE(clip.text.back()));
     CHECK(writeClipboard(owner, payload) && copiedText().size() == 16387);
+    DWORD written = 0;
+    clipboardBusy = true;
+    CHECK(writeClipboardChecked(owner, other, sequence, written) == ClipboardWrite::Busy && !written);
+    clipboardBusy = false;
+    CHECK(writeClipboardChecked(owner, other, sequence + 1, written) == ClipboardWrite::Changed);
+    CHECK(writeClipboardChecked(owner, {}, sequence, written) == ClipboardWrite::Invalid);
+    CHECK(writeClipboardChecked(owner, other, sequence, written) == ClipboardWrite::Written && written == sequence);
+    contested = true;
+    CHECK(writeClipboardChecked(owner, other, sequence, written) == ClipboardWrite::Changed);
+    contested = false;
+    rejectFormat = CF_UNICODETEXT;
+    CHECK(writeClipboardChecked(owner, other, sequence, written) == ClipboardWrite::Failed);
+    rejectFormat = 0;
+    CHECK(checkOutput(makeTextPayload(L"")) == OutputIssue::Empty);
+    CHECK(checkOutput(makeTextPayload(L"  ")) == OutputIssue::None);
+    const auto names = std::filesystem::current_path().wstring() + L'\0' +
+                       (std::filesystem::current_path() / L"not-a-real-file-qa.zzz").wstring() + L'\0';
+    DROPFILES drop{};
+    drop.pFiles = sizeof drop;
+    drop.fWide = TRUE;
+    Part list{Format::Files, std::vector<uint8_t>(sizeof drop + (names.size() + 1) * sizeof(wchar_t))};
+    std::memcpy(list.bytes.data(), &drop, sizeof drop);
+    std::memcpy(list.bytes.data() + sizeof drop, names.c_str(), (names.size() + 1) * sizeof(wchar_t));
+    CHECK(checkOutput({list}) == OutputIssue::MissingFile);
+    CHECK(checkOutput(makeTextPayload(plainText({list}))) == OutputIssue::None);
+    CHECK(checkOutput({{Format::Files, {0,0}}}) == OutputIssue::Unsupported);
     clear();
 }
 } // namespace qa
