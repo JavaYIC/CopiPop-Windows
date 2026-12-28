@@ -683,6 +683,38 @@ void storageTests(const fs::path& root) {
         restrictClipboard(copy);
         CHECK(!db.add(note(L"private",L"before"),copy));
     }
+    {
+        Store db(root / L"retention-policy");
+        CHECK(db.open() && db.privacy().active() && !db.privacy().days);
+        auto addCapture = [&](const wchar_t* value) {
+            uint64_t id = 0;
+            CHECK(db.capture(note(value,value,false), makeTextPayload(value), &id));
+            return id;
+        };
+        const auto existing = addCapture(L"old");
+        PrivacyPolicy config;
+        config.days = 7;
+        config.pausedUntil = std::time(nullptr)+60;
+        config.excluded = L"editor.exe";
+        CHECK(db.savePrivacy(config));
+        CHECK(db.privacy().days == 7 && !db.privacy().active() && db.privacy().blocks(L"Editor.EXE"));
+        config.pausedUntil = 0;
+        CHECK(db.savePrivacy(config));
+        CHECK(addCapture(L"old") == existing);
+        const auto recent = addCapture(L"recent");
+        const auto favorite = addCapture(L"favorite");
+        CHECK(db.toggleFavorite(favorite));
+        const auto slot = addCapture(L"slot");
+        CHECK(db.saveShortcut(2,slot));
+        int count = -1;
+        CHECK(db.expireHistory(std::time(nullptr)+86400,count) && !count);
+        CHECK(db.expireHistory(std::time(nullptr)+86400*8,count) && count==1);
+        CHECK(!db.find(recent) && db.find(existing) && db.find(favorite) && db.find(slot));
+        const auto cancelled = addCapture(L"cancelled");
+        config.days = 0;
+        CHECK(db.savePrivacy(config) && db.expireHistory(std::time(nullptr)+86400*8,count) && !count);
+        CHECK(db.find(cancelled));
+    }
     noteChanges(root / L"changes");
     writerQueue(root / L"writer");
     longBody(root / L"long");

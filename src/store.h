@@ -2,6 +2,7 @@
 
 #include "model.h"
 #include "open_hotkeys.h"
+#include "privacy.h"
 
 #include <filesystem>
 #include <map>
@@ -60,6 +61,9 @@ public:
     std::set<uint64_t> favoritePins() const;
     bool setFavoritePin(uint64_t id, bool enabled);
     bool toggleFavorite(uint64_t id);
+    PrivacyPolicy privacy() const;
+    bool savePrivacy(const PrivacyPolicy& policy);
+    bool expireHistory(int64_t now, int& removed);
     OpenHotkeys openHotkeys() const;
     bool saveOpenHotkeys(const OpenHotkeys& keys);
     const std::filesystem::path& favoritesFolder() const noexcept { return favorites_; }

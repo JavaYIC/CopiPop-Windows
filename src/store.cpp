@@ -277,6 +277,11 @@ bool Store::open() {
             "CREATE INDEX IF NOT EXISTS clips_sizes ON clips(length(payload));"
             "CREATE INDEX IF NOT EXISTS clips_ordinary ON clips(copied DESC,id DESC) "
             "WHERE pinned=0 AND group_name='' AND keyword='';"
+            "CREATE TABLE IF NOT EXISTS privacy_settings(id INTEGER PRIMARY KEY CHECK(id=1),"
+            "recording INTEGER NOT NULL,detect INTEGER NOT NULL,hide INTEGER NOT NULL,minutes INTEGER NOT NULL,"
+            "days INTEGER NOT NULL,paused_until INTEGER NOT NULL,excluded TEXT NOT NULL);"
+            "CREATE TABLE IF NOT EXISTS history_expiry(clip_id INTEGER PRIMARY KEY REFERENCES clips(id) ON DELETE CASCADE,"
+            "expires INTEGER NOT NULL);"
             "CREATE TABLE IF NOT EXISTS shortcuts(slot INTEGER PRIMARY KEY CHECK(slot BETWEEN 1 AND 9),"
             "clip_id INTEGER NOT NULL REFERENCES clips(id) ON DELETE CASCADE);"
             "CREATE TABLE IF NOT EXISTS favorite_fs_commit(id INTEGER PRIMARY KEY CHECK(id=1),token TEXT NOT NULL);"
@@ -350,6 +355,50 @@ bool Store::openReadOnly() {
     if (db_) sqlite3_close(db_);
     db_ = nullptr;
     return false;
+}
+
+PrivacyPolicy Store::privacy() const {
+    PrivacyPolicy value;
+    Statement row(db_, "SELECT recording,detect,hide,minutes,days,paused_until,excluded FROM privacy_settings WHERE id=1");
+    const auto step = row ? row.step() : SQLITE_ERROR;
+    if (step == SQLITE_DONE) return value;
+    if (step == SQLITE_ROW) {
+        value.recording = row.number(0) == 1;
+        value.detect = row.number(1) != 0;
+        value.hide = row.number(2) != 0;
+        value.minutes = static_cast<int>(row.number(3));
+        value.days = static_cast<int>(row.number(4));
+        value.pausedUntil = row.number(5);
+        if (value.valid() && parseExclusions(row.text(6), value.excluded)) return value;
+    }
+    value = {};
+    value.recording = false; // Never silently drop exclusions on a read failure.
+    return value;
+}
+
+bool Store::savePrivacy(const PrivacyPolicy& value) {
+    std::wstring names;
+    if (!value.valid() || !parseExclusions(value.excluded,names)) return false;
+    Transaction tx(db_);
+    Statement save(db_, "INSERT OR REPLACE INTO privacy_settings VALUES(1,?,?,?,?,?,?,?)");
+    if (!tx || !save || !save.bind(1,value.recording) || !save.bind(2,value.detect) || !save.bind(3,value.hide) ||
+        !save.bind(4,value.minutes) || !save.bind(5,value.days) || !save.bind(6,value.pausedUntil) ||
+        !save.bind(7,names) || save.step() != SQLITE_DONE) return false;
+    // Turning off timed retention cancels schedules, never the clips themselves.
+    return (value.days || execute(db_, "DELETE FROM history_expiry")) && tx.commit();
+}
+
+bool Store::expireHistory(int64_t now, int& removed) {
+    removed = 0;
+    Transaction tx(db_);
+    Statement purge(db_, "DELETE FROM clips WHERE id IN (SELECT clip_id FROM history_expiry WHERE expires<=?) "
+        "AND pinned=0 AND group_name='' AND keyword='' AND id NOT IN (SELECT clip_id FROM shortcuts) "
+        "AND id NOT IN (SELECT clip_id FROM favorite_trash) AND id NOT IN (SELECT clip_id FROM recovered_history)");
+    if (!tx || !purge || !purge.bind(1,now) || purge.step()!=SQLITE_DONE) return false;
+    const auto n = sqlite3_changes(db_);
+    if (!tx.commit()) return false;
+    removed = n;
+    return !n || refresh();
 }
 
 OpenHotkeys Store::openHotkeys() const {
@@ -1148,7 +1197,10 @@ bool Store::save(Clip clip, const Payload& payload, bool deduplicate, uint64_t* 
                 !recent.bind(3, clip.source) || !recent.bind(4, id) || !recent.bind(5, encoded) ||
                 recent.step() != SQLITE_DONE) return false;
             if (sqlite3_changes(db_) != 0) {
-                if (!edit.commit() || !refresh()) return false;
+                Statement extend(db_, "UPDATE history_expiry SET expires=? + "
+                    "(SELECT days*86400 FROM privacy_settings WHERE id=1) WHERE clip_id=?");
+                if (!extend || !extend.bind(1,std::time(nullptr)) || !extend.bind(2,id) ||
+                    extend.step()!=SQLITE_DONE || !edit.commit() || !refresh()) return false;
                 if (savedId) *savedId = static_cast<uint64_t>(id);
                 return true;
             }
@@ -1157,11 +1209,24 @@ bool Store::save(Clip clip, const Payload& payload, bool deduplicate, uint64_t* 
     NoteChanges files(favorites_, db_);
     if (!insert(db_, clip, encoded)) return false;
     const auto id = sqlite3_last_insert_rowid(db_);
+    // Only new automatic captures are eligible. Never schedule pre-existing
+    // history, an explicit note, or a deduplication hit for removal.
+    if (deduplicate && !clip.pinned) {
+        Statement schedule(db_, "INSERT INTO history_expiry SELECT ?,? + days*86400 FROM privacy_settings "
+                                 "WHERE id=1 AND days IN (1,7,30,90)");
+        if (!schedule || !schedule.bind(1,id) || !schedule.bind(2,std::time(nullptr)) ||
+            schedule.step()!=SQLITE_DONE) return false;
+    }
     if (!prune(db_, id) || (clip.pinned && !materializeNotes(files, false)) || !edit.commit()) return false;
     files.commit();
     if (!refresh()) return false;
     if (savedId) *savedId = static_cast<uint64_t>(id);
     return true;
+}
+
+static bool cancelExpiry(sqlite3* db, uint64_t id) {
+    Statement remove(db, "DELETE FROM history_expiry WHERE clip_id=?");
+    return remove && remove.bind(1, static_cast<int64_t>(id)) && remove.step() == SQLITE_DONE;
 }
 
 bool Store::update(Clip clip) {
@@ -1177,7 +1242,7 @@ bool Store::update(Clip clip) {
                        "source=?6,group_name=?7,tags=?8,keyword=?9 WHERE id=?10");
     const auto id = static_cast<int64_t>(clip.id);
     if (!row || !bindClip(row, clip) || !row.bind(10, id) || !row.bind(11, clip.abbreviated) || row.step() != SQLITE_DONE ||
-        sqlite3_changes(db_) != 1 || !prune(db_, id) || !edit.commit()) return false;
+        sqlite3_changes(db_) != 1 || !cancelExpiry(db_,id) || !prune(db_, id) || !edit.commit()) return false;
     files.commit();
     return refresh();
 }
@@ -1227,7 +1292,7 @@ bool Store::replaceRow(const Clip& clip, const std::vector<uint8_t>& encoded, bo
                        "keyword=?,payload=? WHERE id=?");
     if (!row || !bindClip(row, clip) || !row.bind(10, restricted.empty() ? encoded : restricted) || !row.bind(11, id) ||
         row.step() != SQLITE_DONE || sqlite3_changes(db_) != 1) return false;
-    return !trimHistory || prune(db_, id, original);
+    return cancelExpiry(db_,id) && (!trimHistory || prune(db_, id, original));
 }
 
 bool Store::readRestoredText(uint64_t id, const std::filesystem::path& path) {
@@ -1441,6 +1506,7 @@ bool Store::saveShortcut(unsigned slot, uint64_t id) {
         Statement row(db_, "DELETE FROM shortcuts WHERE slot=?");
         if (!row || !row.bind(1, slot) || row.step() != SQLITE_DONE) return false;
     } else {
+        if (!cancelExpiry(db_,id)) return false;
         Statement row(db_, "INSERT OR REPLACE INTO shortcuts(slot,clip_id) VALUES(?,?)");
         if (!row || !row.bind(1, slot) || !row.bind(2, static_cast<int64_t>(id)) ||
             row.step() != SQLITE_DONE) return false;
