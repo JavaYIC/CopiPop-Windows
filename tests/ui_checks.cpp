@@ -271,7 +271,7 @@ struct AppTests {
         app.collectHistory(true);
         CHECK(app.store_.items().size() == 1 && app.find(1)->text == L"after lock");
 
-        CHECK(app.monitor_.start(window, historyReadyMessage, captureFailureMessage, app.writer_, app.store_.folder()));
+        CHECK(app.monitor_.start(window, historyReadyMessage, captureFailureMessage, app.writer_, app.store_.folder(), &app.privacy_));
         const auto source = app.monitor_.window();
         CHECK(source && GetWindowThreadProcessId(source, nullptr) != GetCurrentThreadId());
         app.busy_ = true;
@@ -282,6 +282,16 @@ struct AppTests {
             CHECK(SendMessageTimeoutW(source, WM_CLIPBOARDUPDATE, 0, 0, SMTO_BLOCK, 5000, &result));
             if (!(i % 8)) CHECK(SendMessageTimeoutW(source, WM_CLIPBOARDUPDATE, 0, 0, SMTO_BLOCK, 5000, &result));
         }
+        app.policy_.recording = false;
+        app.privacy_.configure(app.policy_);
+        qa::seedClipboard(L"paused");
+        SendMessageW(source,WM_CLIPBOARDUPDATE,0,0);
+        app.bindCurrent(1);
+        CHECK(!app.store_.shortcut(1));
+        app.policy_.recording = true;
+        app.privacy_.configure(app.policy_);
+        qa::seedClipboard(L"验证码 1234");
+        SendMessageW(source,WM_CLIPBOARDUPDATE,0,0);
         app.monitor_.stop();
         app.busy_ = false;
         app.collectHistory(true);
@@ -290,8 +300,32 @@ struct AppTests {
             const auto* clip = app.find(2 + i);
             CHECK(clip && clip->text == L"rapid " + std::to_wstring(i));
         }
-        CHECK(qa::copiedText() == L"rapid 79");
+        CHECK(qa::copiedText() == L"验证码 1234");
         qa::pump();
+        app.show(Page::History);
+        app.rebuildList(app.newestClip());
+        const auto id = app.current();
+        CHECK(PrivacySession::temporary(id) && app.visible_.size() == 82);
+        CHECK(app.lastPreview_.find(L"1234")==std::wstring::npos);
+        CHECK(app.visible_.front().title.find(L"1234")==std::wstring::npos);
+        app.bindCurrent(2);
+        CHECK(!app.store_.shortcut(2));
+        command(pinId);
+        CHECK(!app.find(id)->pinned);
+        qa::seedClipboard(L"unchanged");
+        app.copyClip(id,false);
+        CHECK(qa::copiedText()==L"验证码 1234");
+        CHECK(app.privacy_.expire(GetTickCount64()+301000));
+        app.refreshPrivacy();
+        CHECK(app.visible_.size()==81 && !app.find(id) && app.store_.items().size()==81);
+        app.copyClip(id,false);
+        CHECK(app.feedbackProblem_);
+        app.policy_.minutes = 0;
+        app.privacy_.configure(app.policy_);
+        qa::seedClipboard(L"654321");
+        app.capture();
+        app.collectHistory(true);
+        CHECK(app.privacy_.labels().empty() && app.store_.items().size()==81);
     }
 
     void liveFolderChecks() {

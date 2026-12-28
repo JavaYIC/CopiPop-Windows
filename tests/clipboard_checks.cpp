@@ -108,6 +108,15 @@ void clipboardTests() {
     CHECK(put(formats().excluded, makeGlobal(&flag, sizeof flag)));
     CHECK(capture() == CaptureResult::Excluded && capture(true) == CaptureResult::Excluded);
     CHECK(contentRequests == 0 && payload.empty());
+    seedClipboard(L"blocked");
+    PrivacyPolicy blocked;
+    blocked.excluded = L"Test.exe";
+    ownedBy = nullptr;
+    CHECK(readClipboard(owner,clip,payload,true,nullptr,&blocked)==CaptureResult::Excluded);
+    blocked.excluded.clear();
+    blocked.pausedUntil = std::time(nullptr)+60;
+    CHECK(readClipboard(owner,clip,payload,false,nullptr,&blocked)==CaptureResult::Excluded);
+    CHECK(contentRequests==0 && payload.empty());
     seedClipboard(L"不留历史");
     CHECK(put(formats().history, makeGlobal(&flag, sizeof flag)));
     CHECK(capture() == CaptureResult::Excluded && contentRequests == 0);

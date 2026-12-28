@@ -2,6 +2,7 @@
 
 #include "clipboard.h"
 #include "history_writer.h"
+#include "privacy_session.h"
 #include <atomic>
 #include <future>
 #include <thread>
@@ -12,9 +13,9 @@ namespace clipnest {
 // into another copy of an already captured sequence.
 class CaptureStream {
 public:
-    enum class Result { Captured, Ignored, Waiting, TimedOut };
+    enum class Result { Captured, Ignored, Waiting, TimedOut, Temporary };
 
-    Result read(HWND owner, UINT_PTR timer, bool notification, Clip& clip, Payload& data) {
+    Result read(HWND owner, UINT_PTR timer, bool notification, Clip& clip, Payload& data, PrivacySession* privacy = nullptr) {
         if (!notification && !waiting_) return Result::Ignored;
         KillTimer(owner, timer);
         const auto sequence = GetClipboardSequenceNumber();
@@ -26,7 +27,12 @@ public:
         if (sequence && sequence == received_) return Result::Ignored;
 
         DWORD observed = 0;
-        const auto result = readClipboard(owner, clip, data, false, &observed);
+        const auto policy = privacy ? privacy->policy() : PrivacyPolicy{};
+        if (!policy.active()) {
+            received_ = sequence;
+            return Result::Ignored;
+        }
+        const auto result = readClipboard(owner, clip, data, false, &observed, &policy);
         if (result == CaptureResult::Busy) {
             // Retry quickly during a short producer lock, then back off. Do
             // not let repeated notifications extend the same retry forever.
@@ -39,7 +45,13 @@ public:
         }
         if (observed && received_ == observed) return Result::Ignored;
         received_ = observed;
-        return result == CaptureResult::Captured ? Result::Captured : Result::Ignored;
+        if (result != CaptureResult::Captured) return Result::Ignored;
+        if (privacy) {
+            const auto choice = privacy->route(clip, data);
+            if (choice == PrivacySession::Decision::Skip) return Result::Ignored;
+            if (choice == PrivacySession::Decision::Temporary) return Result::Temporary;
+        }
+        return Result::Captured;
     }
 
 private:
@@ -55,12 +67,14 @@ public:
     enum class Failure : WPARAM { Busy, Storage };
     ~ClipboardMonitor() { stop(); }
 
-    bool start(HWND receiver, UINT saved, UINT error, HistoryWriter& writer, const std::filesystem::path& folder) {
+    bool start(HWND receiver, UINT saved, UINT error, HistoryWriter& writer, const std::filesystem::path& folder,
+               PrivacySession* privacy = nullptr) {
         if (worker_.joinable()) return false;
         receiver_ = receiver;
         saved_ = saved;
         error_ = error;
         writer_ = &writer;
+        privacy_ = privacy;
         folder_ = folder;
         std::promise<HWND> ready;
         auto started = ready.get_future();
@@ -91,7 +105,8 @@ private:
         try {
             Clip clip;
             Payload data;
-            const auto result = stream_.read(window, timer, notification, clip, data);
+            const auto result = stream_.read(window, timer, notification, clip, data, privacy_);
+            if (result == CaptureStream::Result::Temporary) PostMessageW(receiver_, saved_, 1, 0);
             if (result == CaptureStream::Result::Waiting) return;
             if (result == CaptureStream::Result::TimedOut)
                 PostMessageW(receiver_, error_, static_cast<WPARAM>(Failure::Busy), 0);
@@ -140,6 +155,7 @@ private:
     HWND host_ = nullptr, receiver_ = nullptr;
     UINT saved_ = 0, error_ = 0;
     HistoryWriter* writer_ = nullptr;
+    PrivacySession* privacy_ = nullptr;
     std::filesystem::path folder_;
     std::atomic<bool> reading_{false};
     CaptureStream stream_;

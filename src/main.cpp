@@ -360,6 +360,10 @@ private:
     std::vector<uint64_t> selectedIds() const;
     void navigate(int delta);
     void capture(bool notification = true);
+    void privacyTick();
+    void refreshPrivacy();
+    uint64_t newestClip() const;
+    const Clip* display(uint64_t id) const;
     void captureFailed(ClipboardMonitor::Failure reason);
     void collectHistory(bool drain = false);
     void doCommand(int command);
@@ -385,6 +389,12 @@ private:
     void handleUpdateResult();
 
     Store store_;
+    PrivacySession privacy_;
+    PrivacyPolicy policy_;
+    std::vector<Clip> temporary_;
+    std::unordered_map<uint64_t, Clip> masked_;
+    uint64_t maskRevision_ = 0;
+    ULONGLONG nextRetentionCheck_ = 0;
     HistoryWriter writer_;
     ClipboardMonitor monitor_;
     CaptureStream fallbackReader_;
@@ -567,6 +577,8 @@ HWND App::child(DWORD ex, const wchar_t* cls, const wchar_t* title, DWORD style,
 }
 
 void App::initialize() {
+    policy_ = store_.privacy();
+    privacy_.configure(policy_);
     dpi_ = static_cast<int>(GetDpiForWindow(window_));
     const auto instance = GetModuleHandleW(nullptr);
     icon_ = LoadIconW(instance, MAKEINTRESOURCEW(101));
@@ -638,7 +650,7 @@ void App::initialize() {
 // A failed window creation must not leave listeners or shortcuts behind.
 void App::startMonitoring() {
     taskbarCreated_ = RegisterWindowMessageW(L"TaskbarCreated");
-    listen_ = monitor_.start(window_, historyReadyMessage, captureFailureMessage, writer_, store_.folder()) ||
+    listen_ = monitor_.start(window_, historyReadyMessage, captureFailureMessage, writer_, store_.folder(), &privacy_) ||
               AddClipboardFormatListener(window_) != FALSE;
 
     constexpr UINT common = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
@@ -1090,7 +1102,7 @@ bool App::drawItem(const DRAWITEMSTRUCT& item) {
             } else {
                 drawText(dc, glyph_, tone, icon, RECT{u(13),0,u(35),r.bottom}, centered);
                 drawText(dc, active ? strong_ : rowFont_, tone, text, RECT{u(45),0,r.right-u(42),r.bottom});
-                const auto count = id == historyId ? store_.items().size() : pinnedCount_;
+                const auto count = id == historyId ? store_.items().size() + temporary_.size() : pinnedCount_;
                 drawText(dc, small_, active || pressed ? panel : muted, std::to_wstring(count),
                     RECT{r.right-u(50),0,r.right-u(13),r.bottom}, DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
             }
@@ -1585,7 +1597,23 @@ void App::status(std::wstring value, bool problem) {
     if (!feedbackText_.empty()) NotifyWinEvent(EVENT_OBJECT_LIVEREGIONCHANGED, feedback_, OBJID_CLIENT, CHILDID_SELF);
 }
 
+uint64_t App::newestClip() const {
+    const auto& saved = store_.items();
+    const auto recent = privacy_.labels();
+    if (!recent.empty() && (saved.empty() || recent.front().copied >= saved.front().copied)) return recent.front().id;
+    return saved.empty() ? 0 : saved.front().id;
+}
+
+const Clip* App::display(uint64_t id) const {
+    const auto masked = masked_.find(id);
+    return masked == masked_.end() ? find(id) : &masked->second;
+}
+
 const Clip* App::find(uint64_t id) const {
+    if (PrivacySession::temporary(id)) {
+        for (const auto& item : temporary_) if (item.id == id) return &item;
+        return nullptr;
+    }
     return store_.find(id);
 }
 
@@ -1863,8 +1891,26 @@ void App::rebuildList(uint64_t focus) {
     std::vector<const Clip*> matches;
     pinnedCount_ = 0;
     typeCounts_.fill(0);
-    typeCounts_[0] = store_.items().size();
-    for (const auto& item : store_.items()) {
+    temporary_ = privacy_.labels();
+    typeCounts_[0] = store_.items().size() + temporary_.size();
+    if (maskRevision_ != store_.revision()) {
+        masked_.clear();
+        if (policy_.hide) for (const auto& saved : store_.items()) {
+            if (!sensitiveText(saved.title) && !sensitiveText(saved.text)) continue;
+            auto& label = masked_[saved.id];
+            label.id = saved.id;
+            label.revision = saved.revision;
+            label.kind = saved.kind == Kind::Image ? Kind::Text : saved.kind;
+            label.source = saved.source;
+            label.pinned = saved.pinned;
+            label.copied = saved.copied;
+            label.group = saved.group;
+            label.title = L"敏感内容";
+            label.text = L"预览已隐藏，可在隐私设置中更改。";
+        }
+        maskRevision_ = store_.revision();
+    }
+    const auto consider = [&](const Clip& item) {
         if (item.pinned) ++pinnedCount_;
         // kinds[] is in persisted Kind order, with the aggregate button at index zero.
         const auto type = static_cast<size_t>(item.kind) + 1;
@@ -1874,9 +1920,13 @@ void App::rebuildList(uint64_t focus) {
             (typeFilter_ && kinds[typeFilter_ - 1].kind != item.kind) ||
             (!sourceFilter_.empty() && sourceFilter_ != item.source) ||
             (threshold && item.copied < threshold) ||
-            (!searchIndex_.matches(item) && !longSearch_.matches(item.id))) continue;
+            (!searchIndex_.matches(item) && (masked_.count(item.id) || !longSearch_.matches(item.id)))) return;
         matches.push_back(&item);
-    }
+    };
+    for (const auto& item : temporary_) consider(item);
+    for (const auto& item : store_.items()) consider(masked_.count(item.id) ? masked_.at(item.id) : item);
+    if (!temporary_.empty()) std::stable_sort(matches.begin(),matches.end(),
+        [](const Clip* a,const Clip* b) { return a->copied > b->copied; });
     if (sort_ == oldestId) {
         std::reverse(matches.begin(), matches.end());
     } else if (sort_ == titleSortId) {
@@ -2055,7 +2105,8 @@ void App::revealMatch() {
 }
 
 void App::preview() {
-    const Clip* clip = find(current());
+    const Clip* clip = display(current());
+    const bool temporary = clip && PrivacySession::temporary(clip->id);
     const auto ids = selectedIds();
     const bool have = clip != nullptr;
     multiple_ = ids.size() > 1;
@@ -2071,7 +2122,8 @@ void App::preview() {
     }
     EnableWindow(copy_, have && !multiple_);
     ShowWindow(expand_, have ? SW_SHOWNA : SW_HIDE);
-    EnableWindow(pin_, have && ids.size() == 1);
+    EnableWindow(pin_, have && !temporary && ids.size() == 1);
+    EnableWindow(edit_, !temporary);
     ShowWindow(pin_, have && ids.size() == 1 ? SW_SHOWNA : SW_HIDE);
     ShowWindow(edit_, have && ids.size() == 1 ? SW_SHOWNA : SW_HIDE);
     const bool canFeature = favoritesOnly_ && have && ids.size() == 1;
@@ -2145,6 +2197,13 @@ void App::preview() {
         }
         else if (clip->group.empty() && !clip->source.empty() && clip->source != L"Markdown") previewDetails_ += L"  ·  " + sourceName(clip->source);
         text = page;
+        if (temporary && !policy_.hide) {
+            Payload content;
+            if (privacy_.load(clip->id,content)) {
+                text = plainText(content);
+                if (text.size() > 4096) text = text.substr(0,4096) + L"…（部分预览）";
+            }
+        }
         if (detail->abbreviated) text += L"\r\n（暂时无法读取完整预览）";
         if (imageId && !image_) text = imagePending_ ? L"正在载入图片…" : L"此图片暂时无法预览，仍可尝试粘贴。";
         if (!clip->tags.empty()) text += L"\r\n标签  " + clip->tags;
@@ -2153,7 +2212,7 @@ void App::preview() {
         previewTitle_ = L"已选中 " + std::to_wstring(ids.size()) + L" 条";
         previewDetails_ = imageBox_.right - imageBox_.left < u(382) ? L"合并或顺序粘贴" : L"可合并成一段，或加入顺序粘贴队列";
         for (const auto id : ids) {
-            if (const auto* entry = find(id)) text += oneLine(entry->title) + L"\r\n";
+            if (const auto* entry = display(id)) text += oneLine(entry->title) + L"\r\n";
         }
     } else {
         const wchar_t* action = L"新建短语";
@@ -2358,6 +2417,31 @@ void App::collectHistory(bool drain) {
     if (batch.failed) status(std::to_wstring(batch.failed) + L" 条剪贴记录保存失败，请检查容量和目录权限。", true);
 }
 
+void App::refreshPrivacy() {
+    if (busy_ || groupDrag_ || !IsWindowVisible(window_)) { contentDirty_ = true; return; }
+    if (followFirst_ && !favoritesOnly_ && current() == *followFirst_ && !hasQuery_) {
+        SendMessageW(list_,LB_SETSEL,FALSE,-1);
+        rebuildList(newestClip());
+        followFirst_.reset();
+    } else refreshLibrary();
+}
+
+void App::privacyTick() {
+    const auto now = std::time(nullptr);
+    if (privacy_.expire()) {
+        if (pending_ && std::any_of(pending_->payload.begin(),pending_->payload.end(),
+            [](const Part& p) { return p.format == Format::NoHistory; })) cancelPaste();
+        refreshPrivacy();
+    }
+    if (busy_ || groupDrag_) return;
+    if (policy_.days && GetTickCount64() >= nextRetentionCheck_) {
+        nextRetentionCheck_ = GetTickCount64()+60000;
+        int removed = 0;
+        if (!store_.expireHistory(now,removed)) status(L"定期清理未完成，稍后重试。",true);
+        else if (removed) refreshPrivacy();
+    }
+}
+
 void App::captureFailed(ClipboardMonitor::Failure reason) {
     outputStatus(reason == ClipboardMonitor::Failure::Busy ?
         L"剪贴板持续被占用，本次内容未记录，请重新复制。" : L"本次内容未保存，请检查可用空间后重新复制。", true);
@@ -2367,7 +2451,8 @@ void App::capture(bool notification) {
     if (monitor_.window()) return;
     Clip clip;
     Payload payload;
-    const auto result = fallbackReader_.read(window_, captureTimer, notification, clip, payload);
+    const auto result = fallbackReader_.read(window_, captureTimer, notification, clip, payload, &privacy_);
+    if (result == CaptureStream::Result::Temporary) refreshPrivacy();
     if (result == CaptureStream::Result::TimedOut) captureFailed(ClipboardMonitor::Failure::Busy);
     if (result != CaptureStream::Result::Captured) return;
     if (writer_.submit(window_, historyReadyMessage, store_.folder(), clip, payload)) return;
@@ -2378,6 +2463,17 @@ void App::capture(bool notification) {
 }
 
 void App::edit(bool create, bool markdown) {
+    if (!create && PrivacySession::temporary(current())) {
+        status(L"临时内容不能编辑或保存到磁盘。",true);
+        return;
+    }
+    if (!create && masked_.count(current())) {
+        busy_ = true;
+        const auto answer = MessageBoxW(window_,L"编辑器将显示完整内容。继续打开？",L"隐私保护",
+                                       MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING);
+        busy_ = false;
+        if (answer != IDYES) return;
+    }
     Clip item;
     std::wstring body;
     bool editable = true;
@@ -2493,7 +2589,9 @@ bool App::payloadFor(uint64_t id, bool plain, Payload& payload, bool queued) {
     };
     const auto* item = find(id);
     if (!item) return fail(queued ? L"记录已移除，可在队列菜单跳过。" : L"记录已移除，请重新选择。");
-    const auto read = store_.outputSnapshot(id, payload);
+    const bool temporary = PrivacySession::temporary(id);
+    if (temporary && !privacy_.load(id,payload)) return fail(L"临时内容已过期。");
+    const auto read = temporary ? PayloadRead::Loaded : store_.outputSnapshot(id, payload);
     if (read == PayloadRead::Changed) {
         // A synchronous refresh can invalidate item and the visible row.
         syncNotes(true);
@@ -2502,6 +2600,7 @@ bool App::payloadFor(uint64_t id, bool plain, Payload& payload, bool queued) {
     if (read == PayloadRead::Busy) return fail(L"记录正在保存，请稍后重试。");
     if (read != PayloadRead::Loaded)
         return fail(item->pinned ? L"暂时无法读取收藏，请检查文件或同步状态。" : L"暂时无法读取记录，请重试。");
+    if (!temporary && policy_.detect && PrivacySession::sensitive(payload)) restrictClipboard(payload);
     const bool templateText = (!item->keyword.empty() || item->source == manualSource) &&
         item->kind != Kind::Image && item->kind != Kind::Files;
     if (plain || templateText) {
@@ -2648,13 +2747,17 @@ void App::pasteSelection(bool plain, bool merge) {
 void App::bindCurrent(unsigned slot) {
     Clip item;
     Payload payload;
-    const auto read = readClipboard(window_, item, payload, true);
+    const auto read = readClipboard(window_, item, payload, true, nullptr, &policy_);
     if (read == CaptureResult::Excluded) {
-        status(L"来源应用已禁止记录这条内容。", true);
+        outputStatus(L"当前隐私规则或来源应用禁止保存这条内容。", true);
         return;
     }
     if (read != CaptureResult::Captured) {
         status(L"当前剪贴板为空、被占用或不支持此格式。", true);
+        return;
+    }
+    if (policy_.detect && PrivacySession::sensitive(payload)) {
+        outputStatus(L"识别到敏感内容，未写入快捷槽位。", true);
         return;
     }
     collectHistory(true);
@@ -2765,7 +2868,7 @@ void App::actions(HWND anchor, bool forSelection, bool tray, bool onlyFilters) {
         HMENU slots = CreatePopupMenu();
         if (slots) {
             for (UINT slot = 1; slot <= 9; ++slot) {
-                const auto* bound = find(store_.shortcut(slot));
+                const auto* bound = display(store_.shortcut(slot));
                 auto label = std::to_wstring(slot) + L"  ";
                 if (!bound) label += L"空";
                 else for (auto ch : oneLine(bound->title, 25)) {
@@ -2903,6 +3006,25 @@ void App::actions(HWND anchor, bool forSelection, bool tray, bool onlyFilters) {
 }
 
 void App::doCommand(int command) {
+    if (command == eraseId) {
+        const auto ids = selectedIds();
+        const auto count = std::count_if(ids.begin(),ids.end(),PrivacySession::temporary);
+        if (count) {
+            if (static_cast<size_t>(count) != ids.size()) {
+                status(L"请分别清除临时内容和普通历史。",true);
+                return;
+            }
+            cancelPaste();
+            for (auto id : ids) privacy_.clear(id);
+            refreshPrivacy();
+            return;
+        }
+    }
+    if (PrivacySession::temporary(current()) &&
+        (command == pinId || (command > bindId && command <= bindId + 9))) {
+        status(L"临时内容不能收藏或绑定槽位。",true);
+        return;
+    }
     if (command >= typeFilterId && command <= typeFilterId + static_cast<int>(kinds.size())) {
         typeFilter_ = static_cast<size_t>(command - typeFilterId);
         rebuildList();
@@ -3302,7 +3424,7 @@ void App::selectPage(Page page, bool newest) {
         restoreFavoriteScroll();
     } else if (newest) {
         SendMessageW(list_, LB_SETSEL, FALSE, -1);
-        rebuildList(store_.items().empty() ? 0 : store_.items().front().id);
+        rebuildList(newestClip());
     } else rebuildList();
 }
 
@@ -3511,6 +3633,12 @@ LRESULT App::process(UINT message, WPARAM wParam, LPARAM lParam) {
     case WM_SHOWWINDOW:
         if (!wParam) {
             if (groupDrag_) endGroupDrag();
+            if (PrivacySession::temporary(lastPreviewId_)) {
+                SetWindowTextW(body_,L"");
+                if (markdown_) SetWindowTextW(markdown_,L"");
+                lastPreview_.clear();
+                lastPreviewId_ = 0;
+            }
             followFirst_.reset();
             historyViewport_.releaseBuffer();
             if (image_) DeleteObject(std::exchange(image_, nullptr));
@@ -3598,6 +3726,7 @@ LRESULT App::process(UINT message, WPARAM wParam, LPARAM lParam) {
             return 0;
         }
         if (wParam == notesTimer) {
+            privacyTick();
             collectHistory();
             if (!busy_ && !groupDrag_ && IsWindowVisible(window_) && contentDirty_) refreshLibrary();
             syncNotes(false);
@@ -3620,6 +3749,7 @@ LRESULT App::process(UINT message, WPARAM wParam, LPARAM lParam) {
         if (scanPending_) syncNotes(false);
         return 0;
     case historyReadyMessage:
+        if (wParam) refreshPrivacy();
         collectHistory();
         return 0;
     case imageReadyMessage:
