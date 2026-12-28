@@ -28,6 +28,10 @@ static bool noKeys(HWND, DWORD) { return false; }
 }
 
 #define GetClipboardSequenceNumber() qa::sequence
+// Tests deliver synthetic notifications directly to the real worker window.
+// Do not register either test HWND with the desktop's clipboard service.
+#define AddClipboardFormatListener(window) ((window) != nullptr)
+#define RemoveClipboardFormatListener(window) ((void)(window))
 // The isolated test desktop never owns the physical foreground. Use the
 // active top-level window of its own UI thread for foreground decisions.
 #define GetForegroundWindow GetActiveWindow
@@ -38,6 +42,8 @@ static bool noKeys(HWND, DWORD) { return false; }
 #define activatePasteTarget qa::noFocus
 #define sendPaste qa::noKeys
 #include "../src/main.cpp"
+#undef AddClipboardFormatListener
+#undef RemoveClipboardFormatListener
 #undef sendPaste
 #undef activatePasteTarget
 #undef TrackPopupMenu
@@ -233,6 +239,44 @@ struct AppTests {
             Sleep(2);
         }
         CHECK(!app.imagePending_ && !app.longSearch_.pending());
+    }
+
+    void captureStreamChecks() {
+        qa::seedClipboard(L"locked");
+        qa::clipboardBusy = true;
+        app.capture();
+        for (int attempt = 0; attempt < 24; ++attempt) app.capture(false);
+        CHECK(app.feedbackProblem_ && app.feedbackText_.find(L"被占用") != std::wstring::npos);
+        CHECK(app.store_.items().empty());
+        qa::seedClipboard(L"after lock");
+        app.capture();
+        qa::clipboardBusy = false;
+        app.capture(false);
+        app.capture(false); // A late timer must not create another record.
+        app.collectHistory(true);
+        CHECK(app.store_.items().size() == 1 && app.find(1)->text == L"after lock");
+
+        CHECK(app.monitor_.start(window, historyReadyMessage, captureFailureMessage, app.writer_, app.store_.folder()));
+        const auto source = app.monitor_.window();
+        CHECK(source && GetWindowThreadProcessId(source, nullptr) != GetCurrentThreadId());
+        app.busy_ = true;
+        // Do not pump UI notifications until all snapshots have been accepted.
+        for (int i = 0; i < 80; ++i) {
+            qa::seedClipboard(L"rapid " + std::to_wstring(i));
+            DWORD_PTR result = 0;
+            CHECK(SendMessageTimeoutW(source, WM_CLIPBOARDUPDATE, 0, 0, SMTO_BLOCK, 5000, &result));
+            if (!(i % 8)) CHECK(SendMessageTimeoutW(source, WM_CLIPBOARDUPDATE, 0, 0, SMTO_BLOCK, 5000, &result));
+        }
+        app.monitor_.stop();
+        app.busy_ = false;
+        app.collectHistory(true);
+        CHECK(app.store_.items().size() == 81);
+        for (int i = 0; i < 80; ++i) {
+            const auto* clip = app.find(2 + i);
+            CHECK(clip && clip->text == L"rapid " + std::to_wstring(i));
+        }
+        CHECK(qa::copiedText() == L"rapid 79");
+        qa::pump();
     }
 
     void liveFolderChecks() {
@@ -1233,6 +1277,16 @@ struct AppTests {
 namespace qa {
 void uiTests(const fs::path& root, const fs::path& snapshots) {
     const auto instance = GetModuleHandleW(nullptr);
+    {
+        clipnest::App app(root / L"capture");
+        CHECK(app.open());
+        const auto window = app.create(instance);
+        CHECK(window != nullptr);
+        clipnest::AppTests{app, snapshots, window}.captureStreamChecks();
+        DestroyWindow(window);
+        CHECK(UnregisterClassW(clipnest::windowClass, instance));
+        pump();
+    }
     {
         clipnest::App app(root / L"watch");
         CHECK(app.open());

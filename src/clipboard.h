@@ -13,7 +13,8 @@ enum class CaptureResult { Busy, Ignored, Captured, Excluded };
 // Validate external binary formats before importing or handing them to another app.
 bool validClipboardPart(Format format, const uint8_t* bytes, size_t count);
 
-CaptureResult readClipboard(HWND owner, Clip& clip, Payload& payload, bool includeOwned = false);
+CaptureResult readClipboard(HWND owner, Clip& clip, Payload& payload, bool includeOwned = false,
+                            DWORD* sequence = nullptr);
 bool writeClipboard(HWND owner, const Payload& payload, DWORD expectedSequence = 0);
 Payload makeTextPayload(std::wstring_view text);
 std::wstring plainText(const Payload& payload);

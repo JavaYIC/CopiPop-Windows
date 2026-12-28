@@ -19,6 +19,7 @@
 #include "favorites.h"
 #include "group_tree.h"
 #include "history_writer.h"
+#include "clipboard_monitor.h"
 #include "list_scroll.h"
 #include <unordered_map>
 #include "markdown.h"
@@ -60,6 +61,7 @@ constexpr UINT updateReadyMessage = WM_APP + 3;
 constexpr UINT thumbnailsReadyMessage = WM_APP + 4;
 constexpr UINT imageReadyMessage = WM_APP + 5, searchReadyMessage = WM_APP + 6;
 constexpr UINT historyReadyMessage = WM_APP + 7, notesReadyMessage = WM_APP + 8;
+constexpr UINT captureFailureMessage = WM_APP + 9;
 constexpr UINT_PTR captureTimer = 1;
 constexpr UINT_PTR pasteTimer = 2;
 constexpr UINT_PTR updateCheckTimer = 3;
@@ -364,7 +366,8 @@ private:
     uint64_t current() const;
     std::vector<uint64_t> selectedIds() const;
     void navigate(int delta);
-    void capture();
+    void capture(bool notification = true);
+    void captureFailed(ClipboardMonitor::Failure reason);
     void collectHistory(bool drain = false);
     void doCommand(int command);
     void actions(HWND anchor, bool forSelection, bool tray = false, bool onlyFilters = false);
@@ -386,6 +389,8 @@ private:
 
     Store store_;
     HistoryWriter writer_;
+    ClipboardMonitor monitor_;
+    CaptureStream fallbackReader_;
     bool refreshPending_ = false;
     std::optional<uint64_t> followFirst_;
     NoteWatch notesWatch_;
@@ -458,7 +463,6 @@ private:
         ULONGLONG since = 0;
     };
     std::optional<GroupDrag> groupDrag_;
-    int captureAttempts_ = 0;
     int sort_ = newestId;
     size_t typeFilter_ = 0, timeFilter_ = 0;
     std::wstring folder_, sourceFilter_;
@@ -623,7 +627,8 @@ void App::initialize() {
 // A failed window creation must not leave listeners or shortcuts behind.
 void App::startMonitoring() {
     taskbarCreated_ = RegisterWindowMessageW(L"TaskbarCreated");
-    listen_ = AddClipboardFormatListener(window_) != FALSE;
+    listen_ = monitor_.start(window_, historyReadyMessage, captureFailureMessage, writer_, store_.folder()) ||
+              AddClipboardFormatListener(window_) != FALSE;
 
     constexpr UINT common = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
     for (size_t i = 0; i < openKeys_.size(); ++i) {
@@ -2192,33 +2197,27 @@ void App::collectHistory(bool drain) {
             }
         } else contentDirty_ = true;
     }
-    if (followFirst_ && !writer_.pending()) followFirst_.reset();
+    if (followFirst_ && !monitor_.reading() && !writer_.pending()) followFirst_.reset();
     if (batch.failed) status(std::to_wstring(batch.failed) + L" 条剪贴记录保存失败，请检查容量和目录权限。", true);
 }
 
-void App::capture() {
-    KillTimer(window_, captureTimer);
+void App::captureFailed(ClipboardMonitor::Failure reason) {
+    status(reason == ClipboardMonitor::Failure::Busy ?
+        L"剪贴板持续被占用，本次内容未记录，请重新复制。" : L"本次内容未保存，请检查可用空间后重新复制。", true);
+}
+
+void App::capture(bool notification) {
+    if (monitor_.window()) return;
     Clip clip;
     Payload payload;
-    switch (readClipboard(window_, clip, payload)) {
-    case CaptureResult::Busy:
-        if (++captureAttempts_ < 12) SetTimer(window_, captureTimer, 35, nullptr);
-        break;
-    case CaptureResult::Excluded:
-    case CaptureResult::Ignored:
-        break;
-    case CaptureResult::Captured:
-        if (writer_.submit(window_, historyReadyMessage, store_.folder(), clip, payload)) break;
-        // Preserve order and the clipboard snapshot under backpressure.
-        collectHistory(true);
-        if (store_.capture(std::move(clip), std::move(payload))) {
-            if (!busy_ && !groupDrag_ && IsWindowVisible(window_)) refreshLibrary();
-            else contentDirty_ = true;
-        } else {
-            status(L"剪贴记录保存失败，可能已达到本机容量上限。", true);
-        }
-        break;
-    }
+    const auto result = fallbackReader_.read(window_, captureTimer, notification, clip, payload);
+    if (result == CaptureStream::Result::TimedOut) captureFailed(ClipboardMonitor::Failure::Busy);
+    if (result != CaptureStream::Result::Captured) return;
+    if (writer_.submit(window_, historyReadyMessage, store_.folder(), clip, payload)) return;
+    collectHistory(true);
+    if (!store_.capture(std::move(clip), std::move(payload))) captureFailed(ClipboardMonitor::Failure::Storage);
+    else if (!busy_ && !groupDrag_ && IsWindowVisible(window_)) refreshLibrary();
+    else contentDirty_ = true;
 }
 
 void App::edit(bool create, bool markdown) {
@@ -3065,7 +3064,7 @@ void App::show(Page page) {
     followFirst_.reset();
     if (newest) collectHistory();
     selectPage(page, newest);
-    if (newest && writer_.pending()) followFirst_ = current();
+    if (newest && (monitor_.reading() || writer_.pending())) followFirst_ = current();
     ShowWindow(window_, IsIconic(window_) ? SW_RESTORE : SW_SHOW);
     SetForegroundWindow(window_);
     if (expanded_) SetFocus(expand_);
@@ -3300,10 +3299,10 @@ LRESULT App::process(UINT message, WPARAM wParam, LPARAM lParam) {
     case WM_DRAWITEM:
         if (drawItem(*reinterpret_cast<DRAWITEMSTRUCT*>(lParam))) return TRUE;
         break;
+    case captureFailureMessage:
+        captureFailed(static_cast<ClipboardMonitor::Failure>(wParam));
+        return 0;
     case WM_CLIPBOARDUPDATE:
-        captureAttempts_ = 0;
-        // Snapshot each available clipboard sequence promptly. Only retry
-        // when another process still has the clipboard open.
         capture();
         return 0;
     case WM_TIMER:
@@ -3328,7 +3327,7 @@ LRESULT App::process(UINT message, WPARAM wParam, LPARAM lParam) {
             if (!busy_ && !groupDrag_ && IsWindowVisible(window_) && contentDirty_) refreshLibrary();
             syncNotes(false);
         }
-        else if (wParam == captureTimer) capture();
+        else if (wParam == captureTimer) capture(false);
         else if (wParam == pasteTimer) finishPaste();
         else if (wParam == feedbackTimer) status(L"");
         else if (wParam == updateCheckTimer) {
@@ -3481,7 +3480,8 @@ LRESULT App::process(UINT message, WPARAM wParam, LPARAM lParam) {
     case WM_DESTROY:
         closing_ = true;
         KillTimer(window_, captureTimer);
-        if (listen_) RemoveClipboardFormatListener(window_);
+        if (monitor_.window()) monitor_.stop();
+        else if (listen_) RemoveClipboardFormatListener(window_);
         writer_.stop();
         if (favoritesOnly_) rememberFavorites();
         if (lastFavorites_) store_.saveFavoriteView(*lastFavorites_);

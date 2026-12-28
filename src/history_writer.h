@@ -22,11 +22,18 @@ public:
 
     ~HistoryWriter() { stop(); }
 
-    bool submit(HWND window, UINT message, const std::filesystem::path& folder, Clip& clip, Payload& payload) {
+    bool submit(HWND window, UINT message, const std::filesystem::path& folder, Clip& clip, Payload& payload,
+                bool waitForSpace = false) {
         size_t bytes = 0;
         for (const auto& part : payload) bytes += part.bytes.size();
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (stopping_ || clip.pinned || pending_.size() >= 32 || bytes + bytes_ > 64 * 1024 * 1024) return false;
+        constexpr size_t budget = 64 * 1024 * 1024;
+        if (clip.pinned || bytes > budget) return false;
+        std::unique_lock<std::mutex> lock(mutex_);
+        const auto space = [&] { return pending_.size() < 32 && bytes_ <= budget - bytes; };
+        // The monitor may wait for the preceding write after releasing the
+        // clipboard lock. The fallback on the window thread never waits here.
+        if (waitForSpace) space_.wait(lock, [&] { return stopping_ || space(); });
+        if (stopping_ || !space()) return false;
         if (!worker_.joinable()) {
             try { worker_ = std::thread(&HistoryWriter::run, this, window, message, folder); }
             catch (...) { return false; }
@@ -57,6 +64,7 @@ public:
             stopping_ = true;
         }
         wake_.notify_one();
+        space_.notify_all();
         if (worker_.joinable()) worker_.join();
     }
 
@@ -95,6 +103,7 @@ private:
                 ready_.changes.ids.clear();
             }
             bytes_ -= item.bytes;
+            space_.notify_one();
             active_ = false;
             if (pending_.empty()) idle_.notify_all();
             if (notify && !stopping_) PostMessageW(window, message, 0, 0);
@@ -102,7 +111,7 @@ private:
     }
 
     std::mutex mutex_;
-    std::condition_variable wake_, idle_;
+    std::condition_variable wake_, idle_, space_;
     std::deque<Item> pending_;
     bool active_ = false, stopping_ = false;
     size_t bytes_ = 0;

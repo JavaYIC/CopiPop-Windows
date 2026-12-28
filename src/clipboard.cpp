@@ -628,7 +628,7 @@ bool validClipboardPart(Format format, const uint8_t* bytes, size_t count) {
     return false;
 }
 
-CaptureResult readClipboard(HWND owner, Clip& clip, Payload& payload, bool includeOwned)
+CaptureResult readClipboard(HWND owner, Clip& clip, Payload& payload, bool includeOwned, DWORD* sequence)
 {
     Payload result;
     size_t available = maxPayloadBytes;
@@ -639,6 +639,7 @@ CaptureResult readClipboard(HWND owner, Clip& clip, Payload& payload, bool inclu
     {
         OpenClipboardScope lock(owner);
         if (!lock) return CaptureResult::Busy;
+        if (sequence) *sequence = GetClipboardSequenceNumber();
         if (excludedFromHistory()) return CaptureResult::Excluded;
         if (!includeOwned && formats().own && IsClipboardFormatAvailable(formats().own))
             return CaptureResult::Ignored;
@@ -655,6 +656,8 @@ CaptureResult readClipboard(HWND owner, Clip& clip, Payload& payload, bool inclu
             const bool png = copyFormat(result, Format::Png, available);
             image = dib || png;
         }
+        // Delayed rendering can change the sequence during a read. Observe it before unlocking.
+        if (sequence) *sequence = GetClipboardSequenceNumber();
     }
     if (result.empty()) return CaptureResult::Ignored;
 
