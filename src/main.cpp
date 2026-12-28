@@ -33,7 +33,7 @@
 #include "thumbnails.h"
 #include "text_preview.h"
 #include "update_install.h"
-#include "update_network.h"
+#include "update_work.h"
 #include "version.h"
 
 #include <algorithm>
@@ -256,21 +256,6 @@ std::wstring imageDescription(const ImageInfo& image) {
     else swprintf_s(size, L"%.1f KB", image.bytes / 1024.0);
     return std::to_wstring(image.width) + L" × " + std::to_wstring(image.height) + L"  ·  " + size;
 }
-
-struct UpdateWork {
-    std::mutex mutex;
-    std::optional<UpdateRelease> release;
-    std::filesystem::path file;
-
-    ~UpdateWork() {
-        if (!file.empty()) {
-            std::error_code ignored;
-            std::filesystem::remove(file, ignored);
-        }
-    }
-};
-
-enum class UpdateTask { Idle, Check, Download };
 
 struct HistoryRow {
     uint64_t id;
@@ -2349,21 +2334,8 @@ void App::report(bool ok, const wchar_t* success, const wchar_t* failure) {
 
 void App::checkUpdates() {
     if (updateTask_ != UpdateTask::Idle) return;
-    updateTask_ = UpdateTask::Check;
-    try {
-        std::thread([work = updateWork_, window = window_] {
-            try {
-                auto release = checkForUpdate(versionText);
-                const std::lock_guard<std::mutex> lock(work->mutex);
-                work->release = std::move(release);
-            } catch (...) {
-                // Keep the clipboard utility usable when network or parsing fails.
-            }
-            PostMessageW(window, updateReadyMessage, 0, 0);
-        }).detach();
-    } catch (const std::system_error&) {
-        updateTask_ = UpdateTask::Idle;
-    }
+    if (UpdateWork::start(window_, updateReadyMessage, updateWork_,
+        [](UpdateWork& work) { work.check(versionText); })) updateTask_ = UpdateTask::Check;
 }
 
 void App::downloadUpgrade() {
@@ -2372,28 +2344,13 @@ void App::downloadUpgrade() {
     EnableWindow(upgrade_, FALSE);
     SetWindowTextW(upgrade_, L"正在下载…");
     status(L"正在下载更新，完成后会重新启动。");
-    try {
-        std::thread([work = updateWork_, window = window_, release = *availableUpdate_] {
-            try {
-                auto file = downloadUpdate(release);
-                const std::lock_guard<std::mutex> lock(work->mutex);
-                work->file = std::move(file);
-            } catch (...) {
-                // An empty result is treated as a failed download.
-            }
-            PostMessageW(window, updateReadyMessage, 0, 0);
-        }).detach();
-    } catch (const std::system_error&) {
-        handleUpdateResult();
-    }
+    if (!UpdateWork::start(window_, updateReadyMessage, updateWork_,
+        [release = *availableUpdate_](UpdateWork& work) { work.download(release); })) handleUpdateResult();
 }
 
 void App::handleUpdateResult() {
     if (updateTask_ == UpdateTask::Check) {
-        {
-            const std::lock_guard<std::mutex> lock(updateWork_->mutex);
-            availableUpdate_ = std::exchange(updateWork_->release, {});
-        }
+        availableUpdate_ = updateWork_->takeRelease();
         updateTask_ = UpdateTask::Idle;
         ShowWindow(upgrade_, availableUpdate_ ? SW_SHOWNA : SW_HIDE);
         if (availableUpdate_) status(L"发现新版本 " + availableUpdate_->version + L"。");
@@ -2405,11 +2362,7 @@ void App::handleUpdateResult() {
         return;
     }
     KillTimer(window_, updateApplyTimer);
-    std::filesystem::path file;
-    {
-        const std::lock_guard<std::mutex> lock(updateWork_->mutex);
-        file = std::exchange(updateWork_->file, {});
-    }
+    const auto file = updateWork_->takeFile();
     if (!file.empty() && launchUpdateInstaller(file, *availableUpdate_)) {
         DestroyWindow(window_);
         return;

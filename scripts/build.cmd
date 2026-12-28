@@ -22,7 +22,7 @@ if errorlevel 1 (
     popd
     exit /b 1
 )
-cl /nologo /std:c++17 /permissive- /utf-8 /W4 /WX /EHsc /O2 /MT /guard:cf /Gy /Gw /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /DNOMINMAX /DMD4C_USE_UTF16 /GL /Fo:build\ /Fe:%COPIPOP_OUTPUT% src\main.cpp src\dialog.cpp src\markdown.cpp src\clipboard.cpp src\store.cpp src\store_recovery.cpp src\favorites.cpp src\note_snapshot.cpp src\file_journal.cpp src\thumbnails.cpp src\update_network.cpp src\update_install.cpp build\md4c.obj build\app.res /link /SUBSYSTEM:WINDOWS /GUARD:CF /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA /LTCG /OPT:REF /OPT:ICF /MANIFEST:NO user32.lib gdi32.lib comctl32.lib shell32.lib ole32.lib oleacc.lib uuid.lib windowscodecs.lib winsqlite3.lib winhttp.lib bcrypt.lib runtimeobject.lib version.lib
+cl /nologo /std:c++17 /permissive- /utf-8 /W4 /WX /EHsc /O2 /MT /guard:cf /Gy /Gw /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /DNOMINMAX /DMD4C_USE_UTF16 /GL /Fo:build\ /Fe:%COPIPOP_OUTPUT% src\main.cpp src\dialog.cpp src\markdown.cpp src\clipboard.cpp src\store.cpp src\store_preferences.cpp src\store_recovery.cpp src\favorites.cpp src\note_snapshot.cpp src\file_journal.cpp src\thumbnails.cpp src\update_network.cpp src\update_install.cpp build\md4c.obj build\app.res /link /SUBSYSTEM:WINDOWS /GUARD:CF /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA /LTCG /OPT:REF /OPT:ICF /MANIFEST:NO user32.lib gdi32.lib comctl32.lib shell32.lib ole32.lib oleacc.lib uuid.lib windowscodecs.lib winsqlite3.lib winhttp.lib bcrypt.lib runtimeobject.lib version.lib
 set "COPIPOP_BUILD_EXIT=%errorlevel%"
 popd
 exit /b %COPIPOP_BUILD_EXIT%
