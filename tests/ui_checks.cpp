@@ -607,16 +607,36 @@ struct AppTests {
         app.rebuildList(1);
     }
 
+    // Hosted Windows desktops may be narrower than the simulated high-DPI
+    // layouts. Allow this test window to extend off-screen while sizing it.
+    // Preserve the application's minimum, resize frame and exact client checks.
+    static LRESULT CALLBACK testFrame(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
+                                      UINT_PTR, DWORD_PTR context) {
+        const auto result = DefSubclassProc(hwnd, msg, wp, lp);
+        if (msg == WM_GETMINMAXINFO) {
+            auto& limit = reinterpret_cast<MINMAXINFO*>(lp)->ptMaxTrackSize;
+            const auto& requested = *reinterpret_cast<const SIZE*>(context);
+            limit.x = (std::max)(limit.x, requested.cx);
+            limit.y = (std::max)(limit.y, requested.cy);
+        }
+        return result;
+    }
+
     void view(const wchar_t* name, int width = 1040, int height = 616, int dpi = 96) {
         app.dpi_ = dpi;
         app.fonts();
+        SIZE frameSize{};
+        CHECK(SetWindowSubclass(window, testFrame, 1, reinterpret_cast<DWORD_PTR>(&frameSize)));
         for (int i = 0; i < 2; ++i) {
             RECT client{}, frame{};
             GetClientRect(window, &client);
             GetWindowRect(window, &frame);
-            SetWindowPos(window, nullptr, 0, 0, app.u(width) + frame.right - frame.left - client.right,
-                app.u(height) + frame.bottom - frame.top - client.bottom, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE);
+            frameSize = {app.u(width) + frame.right - frame.left - client.right,
+                         app.u(height) + frame.bottom - frame.top - client.bottom};
+            SetWindowPos(window, nullptr, 0, 0, frameSize.cx, frameSize.cy,
+                         SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE);
         }
+        CHECK(RemoveWindowSubclass(window, testFrame, 1));
         app.layout();
         app.preview();
         UpdateWindow(window);
