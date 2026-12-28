@@ -25,6 +25,7 @@
 #include "markdown.h"
 #include "note_snapshot.h"
 #include "note_watch.h"
+#include "paste_target.h"
 #include "sea_badges.h"
 #include "store.h"
 #include "search.h"
@@ -73,13 +74,16 @@ constexpr int closeSearchId = 281, optionsId = 282;
 constexpr int defaultWidth = 1156, defaultHeight = 704;
 constexpr int expandId = 226, minimizeId = 227, maximizeId = 228, closeId = 229;
 constexpr int newMarkdownId = 219, editMarkdownId = 220;
-constexpr UINT_PTR feedbackTimer = 5;
+constexpr UINT_PTR feedbackTimer = 5, resultTimer = 8;
 constexpr UINT_PTR notesTimer = 6;
 constexpr UINT_PTR dragTimer = 7;
 constexpr int openNotesId = 270, changeNotesId = 271, locateNoteId = 272, syncNotesId = 273;
 constexpr int createGroupId = 274, renameGroupId = 275, deleteGroupId = 276;
 constexpr int groupTreeId = 277, toggleGroupsId = 278, childGroupId = 279, addGroupId = 280;
 constexpr int queueHotkey = 2, pasteSlotHotkey = 10, saveSlotHotkey = 30;
+constexpr OpenHotkey backKey{MOD_CONTROL | MOD_ALT | MOD_SHIFT, 'B'};
+constexpr int retryQueueId = 291, backQueueId = 292, skipQueueId = 293, clearQueueId = 294;
+enum class OutputMode { Paste, Copy, CopyAndHide };
 constexpr int settingsId = 287, featureId = 288, recoveryId = 289, undoFavoriteId = 290;
 enum class Page { Resume, History, Favorites };
 constexpr int searchId = 101, listId = 106;
@@ -163,24 +167,6 @@ std::wstring expandSnippet(std::wstring_view text) {
     }
     result.append(text.substr(start));
     return result;
-}
-
-HWND externalTarget(HWND candidate, HWND main) {
-    if (!candidate || candidate == main || GetAncestor(candidate, GA_ROOTOWNER) == main ||
-        candidate == GetShellWindow()) return nullptr;
-    const HWND root = GetAncestor(candidate, GA_ROOT);
-    if (!root || root == main) return nullptr;
-    wchar_t type[80]{};
-    GetClassNameW(root, type, static_cast<int>(std::size(type)));
-    for (const auto* shell : {L"Shell_TrayWnd", L"Shell_SecondaryTrayWnd", L"NotifyIconOverflowWindow",
-                              L"WorkerW", L"Progman"}) {
-        if (std::wstring_view(type) == shell) return nullptr;
-    }
-    return root;
-}
-
-HWND outsideWindow(HWND main) {
-    return externalTarget(GetForegroundWindow(), main);
 }
 
 using ui::drawText;
@@ -374,15 +360,18 @@ private:
     void edit(bool create, bool markdown = false);
     void pasteSelection(bool plain, bool merge);
     void copyClip(uint64_t id, bool hideAfterCopy);
-    void publish(Payload payload, HWND target, bool hideAfterCopy, uint64_t queued = 0);
-    void advanceQueue(uint64_t queued);
+    void publish(Payload payload, DWORD observed, PasteTarget target, uint64_t queued = 0,
+                 OutputMode mode = OutputMode::Paste);
+    void queueMenu(HMENU menu) const;
+    void queueStep(int direction);
+    void rememberTarget(HWND candidate);
     void cancelPaste();
     bool payloadFor(uint64_t id, bool plain, Payload& payload, bool queued = false);
     void outputStatus(std::wstring text, bool problem, bool queued = false);
     void finishPaste();
     void bindCurrent(unsigned slot);
-    void pasteSlot(unsigned slot);
-    void pasteQueue();
+    void pasteSlot(unsigned slot, PasteTarget target);
+    void pasteQueue(PasteTarget target);
     void report(bool ok, const wchar_t* success, const wchar_t* failure);
     void checkUpdates();
     void downloadUpgrade();
@@ -426,7 +415,9 @@ private:
     std::set<uint64_t> featured_;
     size_t featuredCount_ = 0;
     HWND minimize_ = nullptr, maximize_ = nullptr, close_ = nullptr;
-    HWND previous_ = nullptr;
+    PasteTarget previous_;
+    ui::ResultTip resultTip_;
+    bool backRegistered_ = false;
     HFONT font_ = nullptr, strong_ = nullptr, small_ = nullptr, heading_ = nullptr;
     HFONT wordmark_ = nullptr, glyph_ = nullptr, glyphSmall_ = nullptr, bodyFont_ = nullptr;
     HFONT section_ = nullptr, rowFont_ = nullptr, tileFont_ = nullptr;
@@ -478,10 +469,12 @@ private:
     size_t queuePosition_ = 0;
     struct PendingPaste {
         Payload payload;
-        HWND target;
-        DWORD process, sequence;
+        PasteTarget target;
+        DWORD sequence;
         ULONGLONG deadline;
         uint64_t queued;
+        OutputMode mode;
+        bool fromPanel;
     };
     std::optional<PendingPaste> pending_;
     UpdateTask updateTask_ = UpdateTask::Idle;
@@ -531,7 +524,7 @@ HWND App::create(HINSTANCE instance) {
     cls.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(101));
     cls.hIconSm = cls.hIcon;
     if (!RegisterClassExW(&cls)) return nullptr;
-    previous_ = outsideWindow(nullptr);
+    previous_ = PasteTarget::from(GetForegroundWindow(), nullptr);
     constexpr DWORD style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
     const UINT dpi = GetDpiForSystem();
     auto work = MONITORINFO{sizeof(MONITORINFO)};
@@ -637,6 +630,9 @@ void App::startMonitoring() {
         registeredKeys_[i] = RegisterHotKey(window_, key.id(), key.modifiers | MOD_NOREPEAT, key.key) != FALSE;
     }
     hotkeysHealthy_ &= RegisterHotKey(window_, queueHotkey, common, 'B') != FALSE;
+    // Existing custom page shortcuts always take priority over queue navigation.
+    if (openKeys_[0].id() != backKey.id() && openKeys_[1].id() != backKey.id())
+        backRegistered_ = RegisterHotKey(window_, backKey.id(), common | MOD_SHIFT, 'B') != FALSE;
     for (int slot = 1; slot <= 9; ++slot) {
         hotkeysHealthy_ &= RegisterHotKey(window_, pasteSlotHotkey + slot, common | MOD_SHIFT, '0' + slot) != FALSE;
         hotkeysHealthy_ &= RegisterHotKey(window_, saveSlotHotkey + slot, common | MOD_SHIFT, VK_F1 + slot - 1) != FALSE;
@@ -1476,7 +1472,8 @@ std::wstring App::applyOpenKeys(const OpenHotkeys& next) {
     std::wstring error;
     for (size_t i = 0; i < next.size(); ++i) {
         const auto key = next[i];
-        if ((registeredKeys_[0] && key.id() == openKeys_[0].id()) ||
+        if ((backRegistered_ && key.id() == backKey.id()) ||
+            (registeredKeys_[0] && key.id() == openKeys_[0].id()) ||
             (registeredKeys_[1] && key.id() == openKeys_[1].id())) continue;
         if (!RegisterHotKey(window_, key.id(), key.modifiers | MOD_NOREPEAT, key.key)) {
             error = hotkeyName(key) + L" 已被占用或系统保留，请换一个组合。";
@@ -1492,8 +1489,12 @@ std::wstring App::applyOpenKeys(const OpenHotkeys& next) {
     }
     for (size_t i = 0; i < openKeys_.size(); ++i) {
         const int id = openKeys_[i].id();
-        if (registeredKeys_[i] && id != next[0].id() && id != next[1].id()) UnregisterHotKey(window_, id);
+        if (registeredKeys_[i] && id != next[0].id() && id != next[1].id()) {
+            if (id == backKey.id() && listen_) backRegistered_ = true;
+            else UnregisterHotKey(window_, id);
+        }
     }
+    if (next[0].id() == backKey.id() || next[1].id() == backKey.id()) backRegistered_ = false;
     openKeys_ = next;
     registeredKeys_.fill(true);
     updateOpenKeyLabels(true);
@@ -2203,7 +2204,7 @@ void App::collectHistory(bool drain) {
 }
 
 void App::captureFailed(ClipboardMonitor::Failure reason) {
-    status(reason == ClipboardMonitor::Failure::Busy ?
+    outputStatus(reason == ClipboardMonitor::Failure::Busy ?
         L"剪贴板持续被占用，本次内容未记录，请重新复制。" : L"本次内容未保存，请检查可用空间后重新复制。", true);
 }
 
@@ -2320,6 +2321,12 @@ void App::outputStatus(std::wstring text, bool problem, bool queued) {
         text = L"队列 " + std::to_wstring(queuePosition_ + 1) + L"/" + std::to_wstring(queue_.size()) +
                (problem ? L" 等待重试 · " : L" · ") + text;
     }
+    KillTimer(window_, resultTimer);
+    resultTip_.hide();
+    if (!IsWindowVisible(window_) || IsIconic(window_) || GetForegroundWindow() != window_) {
+        if (resultTip_.show(window_, text, u(420), u(22)) &&
+            !SetTimer(window_, resultTimer, problem ? 3900 : 1500, nullptr)) resultTip_.hide();
+    }
     status(std::move(text), problem);
 }
 
@@ -2361,13 +2368,11 @@ bool App::payloadFor(uint64_t id, bool plain, Payload& payload, bool queued) {
 }
 
 void App::copyClip(uint64_t id, bool hideAfterCopy) {
+    cancelPaste();
+    const auto observed = GetClipboardSequenceNumber();
     Payload payload;
-    if (!payloadFor(id, false, payload)) return;
-    publish(std::move(payload), nullptr, hideAfterCopy);
-}
-
-void App::advanceQueue(uint64_t queued) {
-    if (queued && queuePosition_ < queue_.size() && queue_[queuePosition_] == queued) ++queuePosition_;
+    if (payloadFor(id, false, payload))
+        publish(std::move(payload), observed, {}, 0, hideAfterCopy ? OutputMode::CopyAndHide : OutputMode::Copy);
 }
 
 void App::cancelPaste() {
@@ -2375,68 +2380,85 @@ void App::cancelPaste() {
     KillTimer(window_, pasteTimer);
 }
 
-void App::publish(Payload payload, HWND target, bool hideAfterCopy, uint64_t queued) {
-    if (payload.empty()) {
-        status(L"没有可粘贴的内容。");
-        return;
-    }
-    // A newer explicit action supersedes a pending paste, without consuming its queue item.
+void App::publish(Payload payload, DWORD observed, PasteTarget target, uint64_t queued, OutputMode mode) {
     cancelPaste();
-    DWORD process = 0;
-    if (!target || !GetWindowThreadProcessId(target, &process)) {
-        if (!writeClipboard(window_, payload)) {
-            status(L"剪贴板被占用，请重试。", true);
-            return;
-        }
-        advanceQueue(queued);
-        if (hideAfterCopy) {
-            status(L"");
-            ShowWindow(window_, SW_HIDE);
-        } else status(L"已复制，请在目标窗口按 Ctrl+V。");
+    if (payload.empty()) {
+        outputStatus(L"没有可输出的内容。", true, queued != 0);
         return;
     }
-    pending_.emplace(PendingPaste{std::move(payload), target, process, GetClipboardSequenceNumber(),
-                                  GetTickCount64() + 1400, queued});
-    if (!SetTimer(window_, pasteTimer, 20, nullptr)) {
+    const bool fromPanel = GetForegroundWindow() == window_ && IsWindowVisible(window_);
+    pending_.emplace(PendingPaste{std::move(payload), target, observed, GetTickCount64() + 1400, queued, mode, fromPanel});
+    // Copies don't need to wait for the hotkey to be released.
+    if (!target.window || mode != OutputMode::Paste) finishPaste();
+    if (pending_ && !SetTimer(window_, pasteTimer, 20, nullptr)) {
         cancelPaste();
-        status(L"暂时无法粘贴，请重试。", true);
+        outputStatus(L"暂时无法写入剪贴板，请重试。", true, queued != 0);
     }
 }
 
 void App::finishPaste() {
-    if (!pending_ || busy_) { cancelPaste(); return; }
-    const auto sequence = pending_->sequence;
-    if (sequence && GetClipboardSequenceNumber() != sequence) {
+    if (!pending_) return;
+    const auto queued = pending_->queued;
+    const auto fail = [&](const wchar_t* text) {
         cancelPaste();
-        status(L"剪贴板已有新内容，已取消本次粘贴。", true);
-        return;
-    }
+        outputStatus(text, true, queued != 0);
+    };
+    if (busy_) return fail(L"正在处理其他操作，已取消本次粘贴。");
+    const auto sequence = pending_->sequence;
+    if (sequence && GetClipboardSequenceNumber() != sequence)
+        return fail(L"剪贴板已有新内容，本次操作已取消。");
+    const auto target = pending_->target;
+    const auto mode = pending_->mode;
     const bool timeLeft = GetTickCount64() < pending_->deadline;
-    if (timeLeft && ((GetAsyncKeyState(VK_CONTROL) | GetAsyncKeyState(VK_SHIFT) |
+    if (timeLeft && target.window && ((GetAsyncKeyState(VK_CONTROL) | GetAsyncKeyState(VK_SHIFT) |
         GetAsyncKeyState(VK_MENU) | GetAsyncKeyState(VK_LWIN) | GetAsyncKeyState(VK_RWIN) |
         GetAsyncKeyState('V')) & 0x8000)) return;
-    if (!writeClipboard(window_, pending_->payload, sequence)) {
+
+    DWORD written = 0;
+    switch (writeClipboardChecked(window_, pending_->payload, sequence, written)) {
+    case ClipboardWrite::Busy:
         if (timeLeft) return;
-        cancelPaste();
-        status(L"剪贴板被占用，请重试。", true);
+        return fail(L"剪贴板持续被占用，请重试。");
+    case ClipboardWrite::Changed: return fail(L"剪贴板已更改，本次操作已取消。");
+    case ClipboardWrite::Invalid: return fail(L"内容格式无效，无法写入剪贴板。");
+    case ClipboardWrite::Failed: return fail(L"剪贴板写入未完成，请重试。");
+    case ClipboardWrite::Written: break;
+    }
+    const bool fromPanel = pending_->fromPanel;
+    const bool inTime = GetTickCount64() < pending_->deadline;
+    cancelPaste();
+    if (mode != OutputMode::Paste) {
+        if (mode == OutputMode::CopyAndHide) ShowWindow(window_, SW_HIDE);
+        outputStatus(L"已复制。", false);
         return;
     }
-    const auto written = GetClipboardSequenceNumber();
-    const auto target = pending_->target;
-    DWORD process = 0;
-    GetWindowThreadProcessId(target, &process);
-    const bool sameTarget = process != 0 && process == pending_->process;
-    advanceQueue(pending_->queued);
-    cancelPaste();
-    const HWND foreground = outsideWindow(window_);
-    if (timeLeft && sameTarget && (!foreground || foreground == target) && activatePasteTarget(target)) {
-        ShowWindow(window_, SW_HIDE);
-        if (sendPaste(target, written)) { status(L"已粘贴。"); return; }
+    if (!target.valid(window_)) {
+        outputStatus(L"已复制，未找到有效目标，请手动粘贴。", true, queued != 0);
+        return;
     }
-    status(L"已复制，请在目标窗口按 Ctrl+V。");
+    // Only an explicit action from our own palette may restore the old
+    // foreground window. Global hotkeys must keep their original focus.
+    if (inTime && fromPanel && GetForegroundWindow() == window_ && IsWindowVisible(window_))
+        activatePasteTarget(target.window);
+    if (inTime && sequence && target.ready(window_) && sendPaste(target.window, written)) {
+        ShowWindow(window_, SW_HIDE);
+        std::wstring result = L"已发送粘贴指令。";
+        if (queued && queuePosition_ < queue_.size() && queue_[queuePosition_] == queued) {
+            ++queuePosition_;
+            result = L"队列 " + std::to_wstring(queuePosition_) + L"/" + std::to_wstring(queue_.size()) +
+                     L" · " + result;
+        }
+        outputStatus(std::move(result), false);
+        return;
+    }
+    if (written && written != GetClipboardSequenceNumber())
+        outputStatus(L"剪贴板已有新内容，已取消自动粘贴。", true, queued != 0);
+    else outputStatus(L"已复制，自动粘贴未完成。可按 Ctrl+V。", true, queued != 0);
 }
 
 void App::pasteSelection(bool plain, bool merge) {
+    cancelPaste();
+    const auto observed = GetClipboardSequenceNumber();
     const auto ids = selectedIds();
     if (ids.empty()) return;
     if (ids.size() > 1 || merge) {
@@ -2452,11 +2474,11 @@ void App::pasteSelection(bool plain, bool merge) {
             if (!combined.empty()) combined += L"\r\n";
             combined += text;
         }
-        publish(makeTextPayload(combined), previous_, false);
+        publish(makeTextPayload(combined), observed, previous_);
         return;
     }
     Payload payload;
-    if (payloadFor(ids.front(), plain, payload)) publish(std::move(payload), previous_, false);
+    if (payloadFor(ids.front(), plain, payload)) publish(std::move(payload), observed, previous_);
 }
 
 void App::bindCurrent(unsigned slot) {
@@ -2483,23 +2505,54 @@ void App::bindCurrent(unsigned slot) {
     rebuildList(id);
 }
 
-void App::pasteSlot(unsigned slot) {
+void App::pasteSlot(unsigned slot, PasteTarget target) {
+    cancelPaste();
+    const auto observed = GetClipboardSequenceNumber();
     Payload payload;
     const auto id = store_.shortcut(slot);
     if (!id) outputStatus(L"该快捷槽位还没有内容。", true);
-    else if (payloadFor(id, false, payload)) publish(std::move(payload), previous_, false);
+    else if (payloadFor(id, false, payload)) publish(std::move(payload), observed, target);
 }
 
-void App::pasteQueue() {
-    if (pending_ && pending_->queued) return;
-    while (queuePosition_ < queue_.size()) {
-        const auto id = queue_[queuePosition_];
-        if (!find(id)) { ++queuePosition_; continue; }
-        Payload payload;
-        if (payloadFor(id, false, payload, true)) publish(std::move(payload), previous_, false, id);
+void App::pasteQueue(PasteTarget target) {
+    if (pending_ && pending_->queued) {
+        outputStatus(L"正在等待按键释放或剪贴板空闲。", false, true);
         return;
     }
-    status(L"没有待粘贴的队列条目。");
+    cancelPaste();
+    if (queuePosition_ >= queue_.size()) {
+        outputStatus(queue_.empty() ? L"尚未设置顺序粘贴队列。" : L"队列已结束，可返回上一项。", false);
+        return;
+    }
+    const auto observed = GetClipboardSequenceNumber();
+    const auto id = queue_[queuePosition_];
+    Payload payload;
+    if (payloadFor(id, false, payload, true)) publish(std::move(payload), observed, target, id);
+}
+
+void App::queueStep(int direction) {
+    if (queue_.empty()) { outputStatus(L"尚未设置顺序粘贴队列。", false); return; }
+    cancelPaste();
+    if (direction < 0 && queuePosition_ > 0) --queuePosition_;
+    if (direction > 0 && queuePosition_ < queue_.size()) ++queuePosition_;
+    if (queuePosition_ == queue_.size()) outputStatus(L"队列已结束，可返回上一项。", false);
+    else outputStatus(L"按 Ctrl+Alt+B 粘贴当前项。", false, true);
+}
+
+void App::queueMenu(HMENU menu) const {
+    if (queue_.empty()) return;
+    const HMENU sub = CreatePopupMenu();
+    if (!sub) return;
+    const bool available = queuePosition_ < queue_.size();
+    const auto name = available ? L"⇥  顺序粘贴 " + std::to_wstring(queuePosition_ + 1) + L"/" +
+                      std::to_wstring(queue_.size()) : std::wstring(L"⇥  顺序粘贴（已结束）");
+    AppendMenuW(sub, available ? MF_STRING : MF_GRAYED, retryQueueId, L"↻  粘贴或重试当前项\tCtrl+Alt+B");
+    AppendMenuW(sub, queuePosition_ ? MF_STRING : MF_GRAYED, backQueueId,
+                backRegistered_ ? L"↑  返回上一项\tCtrl+Alt+Shift+B" : L"↑  返回上一项");
+    AppendMenuW(sub, available ? MF_STRING : MF_GRAYED, skipQueueId, L"↓  跳过当前项");
+    AppendMenuW(sub, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(sub, MF_STRING, clearQueueId, L"×  清空队列");
+    if (!AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(sub), name.c_str())) DestroyMenu(sub);
 }
 
 void App::actions(HWND anchor, bool forSelection, bool tray, bool onlyFilters) {
@@ -2636,6 +2689,7 @@ void App::actions(HWND anchor, bool forSelection, bool tray, bool onlyFilters) {
             add(menu, helpId, L"快捷键与使用方式");
         }
     }
+    if (!onlyFilters) queueMenu(menu);
     if (!forSelection && !onlyFilters) {
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         add(menu, exitId, L"退出 CopiPop");
@@ -2802,11 +2856,20 @@ void App::doCommand(int command) {
         if (ids.size() == 1) copyClip(ids.front(), false);
         break;
     }
+    case retryQueueId: pasteQueue(previous_); break;
+    case backQueueId: queueStep(-1); break;
+    case skipQueueId: queueStep(1); break;
+    case clearQueueId:
+        cancelPaste();
+        queue_.clear();
+        queuePosition_ = 0;
+        outputStatus(L"已清空队列，原记录仍保留。", false);
+        break;
     case queueId:
         cancelPaste();
         queue_ = selectedIds();
         queuePosition_ = 0;
-        if (!queue_.empty()) status(L"队列已就绪，Ctrl+Alt+B 逐条粘贴。");
+        if (!queue_.empty()) outputStatus(L"按 Ctrl+Alt+B 逐条粘贴。", false, true);
         break;
     case featureId: {
         const auto id = current();
@@ -2958,7 +3021,8 @@ void App::doCommand(int command) {
             L"Ctrl+E  编辑选中条目    Ctrl+S  保存\n"
             L"Markdown 编辑时 Ctrl+P  切换预览\n"
             L"Ctrl / Shift 多选，可合并或设为顺序粘贴队列\n"
-            L"Ctrl+Alt+B  逐条粘贴队列\n"
+            L"Ctrl+Alt+B  粘贴队列当前项，未发送时可重试\n"
+            L"更多 → 顺序粘贴  返回上一项、跳过或清空（默认 Ctrl+Alt+Shift+B 返回）\n"
             L"Ctrl+Alt+Shift+1–9  粘贴槽位\n"
             L"Ctrl+Alt+Shift+F1–F9  复制系统剪贴板到槽位\n"
             L"从预览标题向其他应用拖动可拖放剪贴\n"
@@ -3074,8 +3138,17 @@ void App::selectPage(Page page, bool newest) {
     } else rebuildList();
 }
 
+void App::rememberTarget(HWND candidate) {
+    if (candidate == window_ || (candidate && GetAncestor(candidate, GA_ROOTOWNER) == window_)) return;
+    const auto next = PasteTarget::from(candidate, window_);
+    // WM_ACTIVATE can arrive after the old window lost its focused control.
+    if (next.window && previous_.window == next.window && previous_.process == next.process &&
+        previous_.thread == next.thread && previous_.focus && !next.focus) return;
+    previous_ = next;
+}
+
 void App::show(Page page) {
-    if (auto target = outsideWindow(window_)) previous_ = target;
+    rememberTarget(GetForegroundWindow());
     if (auto popup = GetLastActivePopup(window_); busy_ && popup != window_) {
         SetForegroundWindow(popup);
         return;
@@ -3096,7 +3169,7 @@ void App::show(Page page) {
 
 void App::hideAndReturnFocus() {
     ShowWindow(window_, SW_HIDE);
-    if (previous_ && IsWindow(previous_)) activatePasteTarget(previous_);
+    if (previous_.valid(window_)) activatePasteTarget(previous_.window);
 }
 
 bool App::handleInput(const MSG& message) {
@@ -3137,8 +3210,10 @@ bool App::handleInput(const MSG& message) {
                 for (const auto& row : visible_) {
                     const auto* item = find(row.id);
                     if (!item || item->keyword.empty() || fold(item->keyword) != query) continue;
+                    cancelPaste();
+                    const auto observed = GetClipboardSequenceNumber();
                     Payload payload;
-                    if (payloadFor(row.id, false, payload)) publish(std::move(payload), previous_, false);
+                    if (payloadFor(row.id, false, payload)) publish(std::move(payload), observed, previous_);
                     return true;
                 }
             }
@@ -3350,6 +3425,7 @@ LRESULT App::process(UINT message, WPARAM wParam, LPARAM lParam) {
         }
         else if (wParam == captureTimer) capture(false);
         else if (wParam == pasteTimer) finishPaste();
+        else if (wParam == resultTimer) { KillTimer(window_, resultTimer); resultTip_.hide(); }
         else if (wParam == feedbackTimer) status(L"");
         else if (wParam == updateCheckTimer) {
             SetTimer(window_, updateCheckTimer, updateCheckInterval, nullptr);
@@ -3399,9 +3475,10 @@ LRESULT App::process(UINT message, WPARAM wParam, LPARAM lParam) {
             show(Page::History);
             return 0;
         }
-        if (auto target = outsideWindow(window_)) previous_ = target;
-        if (id == queueHotkey) pasteQueue();
-        else if (id > pasteSlotHotkey && id <= pasteSlotHotkey + 9) pasteSlot(id - pasteSlotHotkey);
+        const auto target = PasteTarget::from(GetForegroundWindow(), window_);
+        if (id == queueHotkey) pasteQueue(target);
+        else if (id == backKey.id()) queueStep(-1);
+        else if (id > pasteSlotHotkey && id <= pasteSlotHotkey + 9) pasteSlot(id - pasteSlotHotkey, target);
         else if (id > saveSlotHotkey && id <= saveSlotHotkey + 9) bindCurrent(id - saveSlotHotkey);
         return 0;
     }
@@ -3412,14 +3489,14 @@ LRESULT App::process(UINT message, WPARAM wParam, LPARAM lParam) {
         if (busy_) return 0;
         if (lParam == WM_LBUTTONUP || lParam == WM_LBUTTONDBLCLK) show();
         else if (lParam == WM_RBUTTONUP || lParam == WM_CONTEXTMENU) {
-            if (auto target = outsideWindow(window_)) previous_ = target;
+            rememberTarget(GetForegroundWindow());
             actions(nullptr, false, true);
         }
         return 0;
     case WM_ACTIVATE:
         if (LOWORD(wParam) != WA_INACTIVE) {
             if (!busy_ && list_) syncNotes(false);
-            if (auto previous = externalTarget(reinterpret_cast<HWND>(lParam), window_)) previous_ = previous;
+            if (!busy_) rememberTarget(reinterpret_cast<HWND>(lParam));
         }
         break;
     case WM_NOTIFY:
@@ -3518,6 +3595,8 @@ LRESULT App::process(UINT message, WPARAM wParam, LPARAM lParam) {
         for (size_t i = 0; i < openKeys_.size(); ++i)
             if (registeredKeys_[i]) UnregisterHotKey(window_, openKeys_[i].id());
         UnregisterHotKey(window_, queueHotkey);
+        if (backRegistered_) UnregisterHotKey(window_, backKey.id());
+        resultTip_.hide();
         for (int slot = 1; slot <= 9; ++slot) {
             UnregisterHotKey(window_, pasteSlotHotkey + slot);
             UnregisterHotKey(window_, saveSlotHotkey + slot);

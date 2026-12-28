@@ -14,6 +14,16 @@ static bool open = false;
 bool clipboardBusy = false;
 DWORD sequence = 1;
 static unsigned contentRequests = 0;
+static HWND foreground{};
+static int heldKey = 0;
+static UINT inputLimit = 4;
+static std::vector<INPUT> injected;
+static SHORT held(int key) { return key == heldKey ? static_cast<SHORT>(0x8000) : 0; }
+static UINT send(UINT count, INPUT* events, int) {
+    const auto sent = (std::min)(count, inputLimit);
+    injected.insert(injected.end(), events, events + sent);
+    return sent;
+}
 static HWND openedBy{}, ownedBy{};
 static bool contested = false;
 static UINT rejectFormat = 0;
@@ -51,7 +61,13 @@ static HANDLE get(UINT type) {
 #define EmptyClipboard qa::clear
 #define IsClipboardFormatAvailable qa::available
 #define GetClipboardSequenceNumber() qa::sequence
+#define GetForegroundWindow() qa::foreground
+#define GetAsyncKeyState qa::held
+#define SendInput qa::send
 #include "../src/clipboard.cpp"
+#undef SendInput
+#undef GetAsyncKeyState
+#undef GetForegroundWindow
 #undef OpenClipboard
 #undef CloseClipboard
 #undef GetClipboardOwner
@@ -160,6 +176,27 @@ void clipboardTests() {
     CHECK(checkOutput({list}) == OutputIssue::MissingFile);
     CHECK(checkOutput(makeTextPayload(plainText({list}))) == OutputIssue::None);
     CHECK(checkOutput({{Format::Files, {0,0}}}) == OutputIssue::Unsupported);
+    CHECK(!sendPaste(owner, sequence) && injected.empty());
+    foreground = owner;
+    CHECK(!sendPaste(owner, sequence + 1) && !sendPaste(owner, 0) && injected.empty());
+    heldKey = VK_MENU;
+    CHECK(!sendPaste(owner, sequence) && injected.empty());
+    heldKey = 0;
+    CHECK(sendPaste(owner, sequence) && injected.size() == 4);
+    CHECK(injected.front().ki.wVk == VK_CONTROL && injected[1].ki.wVk == 'V' &&
+          injected[2].ki.dwFlags == KEYEVENTF_KEYUP && injected.back().ki.wVk == VK_CONTROL);
+    injected.clear();
+    inputLimit = 2;
+    CHECK(!sendPaste(owner, sequence) && injected.size() == 4);
+    CHECK(injected[2].ki.wVk == 'V' && injected[2].ki.dwFlags == KEYEVENTF_KEYUP &&
+          injected.back().ki.wVk == VK_CONTROL && injected.back().ki.dwFlags == KEYEVENTF_KEYUP);
+    injected.clear();
+    heldKey = VK_CONTROL;
+    inputLimit = 1;
+    CHECK(!sendPaste(owner, sequence) && injected.size() == 2);
+    CHECK(injected[0].ki.wVk == 'V' && injected[1].ki.wVk == 'V' && injected[1].ki.dwFlags == KEYEVENTF_KEYUP);
+    heldKey = 0;
+    foreground = nullptr;
     clear();
 }
 } // namespace qa

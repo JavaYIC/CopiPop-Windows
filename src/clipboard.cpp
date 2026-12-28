@@ -842,7 +842,18 @@ bool sendPaste(HWND target, DWORD sequence)
     add('V');
     add('V', KEYEVENTF_KEYUP);
     if (!controlHeld) add(VK_CONTROL, KEYEVENTF_KEYUP);
-    return SendInput(count, events.data(), sizeof(INPUT)) == count;
+    const auto sent = SendInput(count, events.data(), sizeof(INPUT));
+    if (sent == count) return true;
+    // A short write may have injected key-down but not its matching key-up.
+    // Only release keys we pressed, never a Ctrl the user was already holding.
+    if (sent) {
+        const bool vDown = sent == (controlHeld ? 1u : 2u);
+        count = 0;
+        if (vDown) add('V', KEYEVENTF_KEYUP);
+        if (!controlHeld) add(VK_CONTROL, KEYEVENTF_KEYUP);
+        if (count) SendInput(count, events.data(), sizeof(INPUT));
+    }
+    return false;
 }
 
 }

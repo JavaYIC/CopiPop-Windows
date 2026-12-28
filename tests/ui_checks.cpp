@@ -23,8 +23,20 @@ static BOOL menu(HMENU handle, UINT, int, int, int, HWND, const RECT*) {
     return choice && GetMenuState(handle, choice, MF_BYCOMMAND) != static_cast<UINT>(-1) ?
            static_cast<BOOL>(choice) : 0;
 }
-static bool noFocus(HWND) { return false; }
-static bool noKeys(HWND, DWORD) { return false; }
+static bool allowFocus = false, allowKeys = false;
+static unsigned sends = 0;
+static HWND restoreField = nullptr;
+static bool testFocus(HWND window) {
+    if (allowFocus) {
+        SetActiveWindow(window);
+        if (restoreField) SetFocus(restoreField); // Model an editor restoring its last edit control.
+    }
+    return GetActiveWindow() == window;
+}
+static bool testKeys(HWND window, DWORD written) {
+    ++sends;
+    return allowKeys && GetActiveWindow() == window && written && sequence == written;
+}
 }
 
 #define GetClipboardSequenceNumber() qa::sequence
@@ -39,8 +51,8 @@ static bool noKeys(HWND, DWORD) { return false; }
 #define GetKeyState qa::keyState
 #define MessageBoxW qa::confirm
 #define TrackPopupMenu qa::menu
-#define activatePasteTarget qa::noFocus
-#define sendPaste qa::noKeys
+#define activatePasteTarget qa::testFocus
+#define sendPaste qa::testKeys
 #include "../src/main.cpp"
 #undef AddClipboardFormatListener
 #undef RemoveClipboardFormatListener
@@ -536,7 +548,7 @@ struct AppTests {
         app.actions(app.list_, true);
         CHECK(app.store_.shortcut(3) == 6);
         qa::seedClipboard(L"old");
-        app.pasteSlot(3);
+        app.pasteSlot(3, {});
         CHECK(qa::copiedText() == app.find(6)->text);
         command(unbindId + 3);
         CHECK(!app.store_.shortcut(3));
@@ -579,33 +591,7 @@ struct AppTests {
         CHECK(IsWindowVisible(app.queueButton_) && !IsWindowVisible(app.copy_));
         SendMessageW(app.queueButton_, BM_CLICK, 0, 0);
         CHECK(app.queue_.size() == 2 && app.queuePosition_ == 0);
-        qa::clipboardBusy = true;
-        app.pasteQueue();
-        CHECK(app.queuePosition_ == 0 && app.feedbackProblem_);
-        qa::clipboardBusy = false;
-        app.previous_ = window; // valid HWND in our private desktop, OS input remains disabled
-        app.pasteQueue();
-        CHECK(app.pending_ && app.pending_->queued == 3);
-        qa::seedClipboard(L"newer");
-        app.finishPaste();
-        CHECK(!app.pending_ && !app.queuePosition_ && qa::copiedText() == L"newer");
-        app.pasteQueue();
-        qa::ctrl = true;
-        app.finishPaste();
-        CHECK(app.pending_ && !app.queuePosition_);
-        qa::ctrl = false;
-        app.finishPaste();
-        CHECK(!app.pending_ && app.queuePosition_ == 1 && qa::copiedText() == app.find(3)->text);
-        app.pasteQueue();
-        app.busy_ = true;
-        app.finishPaste();
-        app.busy_ = false;
-        CHECK(!app.pending_ && app.queuePosition_ == 1);
-        app.previous_ = nullptr;
-        app.pasteQueue();
-        CHECK(app.queuePosition_ == 2 && qa::copiedText() == first);
-        app.pasteQueue();
-        CHECK(app.queuePosition_ == 2 && qa::copiedText() == first);
+        queueChecks(first);
         app.status(L"");
         app.rebuildList(4);
         command(favoritesId);
@@ -618,6 +604,109 @@ struct AppTests {
         SendMessageW(window, WM_COMMAND, MAKEWPARAM(listId, LBN_DBLCLK), reinterpret_cast<LPARAM>(app.list_));
         CHECK(IsWindowVisible(window) && qa::copiedText() == app.find(3)->text);
         app.status(L"");
+    }
+
+    void queueChecks(const std::wstring& first) {
+        const HWND target = CreateWindowExW(WS_EX_TOOLWINDOW, L"STATIC", L"private test",
+            WS_OVERLAPPEDWINDOW | WS_VISIBLE, 10, 10, 200, 140, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+        CHECK(target);
+        const auto field = [&](int y) { return CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE,
+            10, y, 100, 30, target, nullptr, GetModuleHandleW(nullptr), nullptr); };
+        const auto one = field(10), two = field(50);
+        CHECK(one && two);
+        SetActiveWindow(target);
+        SetFocus(one);
+        const auto external = PasteTarget::from(target, window);
+        CHECK(external.window == target && external.focus == one && external.ready(window));
+        CHECK(!PasteTarget::from(GetDesktopWindow(), window).window);
+        CHECK(!PasteTarget::from(window, window).window);
+        auto stale = external;
+        ++stale.process;
+        CHECK(!stale.valid(window) && !stale.ready(window));
+        app.previous_ = external;
+        app.rememberTarget(GetDesktopWindow());
+        CHECK(!app.previous_.window);
+        app.pasteQueue(external);
+        CHECK(app.pending_ && app.pending_->queued == 3);
+        qa::seedClipboard(L"newer");
+        app.finishPaste();
+        CHECK(!app.pending_ && !app.queuePosition_ && qa::copiedText() == L"newer");
+        qa::clipboardBusy = true;
+        app.pasteQueue(external);
+        app.finishPaste();
+        CHECK(app.pending_ && !app.queuePosition_);
+        app.pending_->deadline = 0;
+        app.finishPaste();
+        CHECK(!app.pending_ && !app.queuePosition_ && app.feedbackProblem_);
+        qa::clipboardBusy = false;
+        app.pasteQueue(external);
+        qa::ctrl = true;
+        app.finishPaste();
+        CHECK(app.pending_ && !app.queuePosition_);
+        app.pending_->deadline = 0;
+        app.finishPaste();
+        qa::ctrl = false;
+        CHECK(!app.pending_ && !app.queuePosition_ && !qa::sends);
+        app.pasteQueue(external);
+        SetFocus(two);
+        app.finishPaste();
+        CHECK(!app.queuePosition_ && !qa::sends && GetFocus() == two);
+        SetFocus(one);
+        app.pasteQueue(external);
+        app.finishPaste();
+        CHECK(!app.queuePosition_ && qa::sends == 1 && app.feedbackProblem_);
+        CHECK(app.feedbackText_.find(L"等待重试") != std::wstring::npos);
+        qa::allowKeys = true;
+        SendMessageW(window, WM_HOTKEY, queueHotkey, 0);
+        app.finishPaste();
+        CHECK(!app.pending_ && app.queuePosition_ == 1 && qa::copiedText() == app.find(3)->text);
+        CHECK(qa::sends == 2 && !app.feedbackProblem_ && app.feedbackText_.find(L"已发送") != std::wstring::npos);
+        CHECK(IsWindowVisible(app.resultTip_.window()) && GetActiveWindow() == target);
+        SendMessageW(window, WM_TIMER, resultTimer, 0);
+        CHECK(!app.resultTip_.window());
+        app.pasteQueue(external);
+        app.busy_ = true;
+        app.finishPaste();
+        app.busy_ = false;
+        CHECK(!app.pending_ && app.queuePosition_ == 1);
+        app.pasteQueue(external);
+        ShowWindow(window, SW_SHOW);
+        SetActiveWindow(window);
+        app.finishPaste();
+        CHECK(qa::sends == 2 && app.queuePosition_ == 1 && GetActiveWindow() == window);
+        app.previous_ = external;
+        SendMessageW(window, WM_HOTKEY, queueHotkey, 0);
+        CHECK(!app.pending_ && app.queuePosition_ == 1 && qa::copiedText() == first && qa::sends == 2);
+        app.pasteQueue(external);
+        app.finishPaste(); // Could not restore the previous window.
+        CHECK(app.queuePosition_ == 1 && qa::sends == 2);
+        qa::allowFocus = true;
+        qa::restoreField = one;
+        command(retryQueueId);
+        CHECK(app.pending_ && app.pending_->target.focus == one && app.pending_->fromPanel);
+        app.finishPaste();
+        CHECK(GetActiveWindow() == target && GetFocus() == one);
+        qa::restoreField = nullptr;
+        CHECK(app.queuePosition_ == 2 && qa::sends == 3 && qa::copiedText() == first);
+        SendMessageW(window, WM_HOTKEY, backKey.id(), 0);
+        CHECK(app.queuePosition_ == 1 && qa::sends == 3 && !app.pending_);
+        command(backQueueId);
+        CHECK(!app.queuePosition_);
+        app.pasteQueue(PasteTarget::from(target, window));
+        DestroyWindow(target);
+        app.finishPaste();
+        CHECK(!app.queuePosition_ && qa::sends == 3 && app.feedbackProblem_);
+        app.queue_[0] = 9999999;
+        app.pasteQueue({});
+        CHECK(!app.queuePosition_ && app.feedbackText_.find(L"移除") != std::wstring::npos);
+        command(skipQueueId);
+        CHECK(app.queuePosition_ == 1);
+        command(clearQueueId);
+        CHECK(app.queue_.empty() && !app.queuePosition_ && app.find(3) && app.find(4));
+        qa::allowKeys = qa::allowFocus = false;
+        ShowWindow(window, SW_SHOW);
+        SetActiveWindow(window);
+        app.previous_ = {};
     }
 
     void sunnyBayChecks() {
@@ -891,6 +980,15 @@ struct AppTests {
         CHECK(RegisterHotKey(nullptr, 94, mods, VK_F17));
         CHECK(UnregisterHotKey(nullptr, 94));
         CHECK(app.applyOpenKeys({second, first}).empty());
+        CHECK(RegisterHotKey(window, backKey.id(), backKey.modifiers | MOD_NOREPEAT, backKey.key));
+        app.backRegistered_ = true;
+        app.listen_ = true;
+        CHECK(app.applyOpenKeys({second, backKey}).empty() && !app.backRegistered_);
+        CHECK(app.store_.openHotkeys()[1].id() == backKey.id());
+        CHECK(app.applyOpenKeys({second, first}).empty() && app.backRegistered_);
+        CHECK(UnregisterHotKey(window, backKey.id()));
+        app.backRegistered_ = false;
+        app.listen_ = false;
     }
 
     void favoriteRestart(bool reopened) {
@@ -1229,7 +1327,7 @@ struct AppTests {
     }
 
     void run() {
-        app.previous_ = nullptr;
+        app.previous_ = {};
         ShowWindow(window, SW_SHOWNORMAL);
         CHECK(IsWindowVisible(window) && !app.listen_ && !app.tray_.hWnd);
         view(L"initial");

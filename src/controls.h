@@ -3,6 +3,7 @@
 #include "brand.h"
 #include <commctrl.h>
 #include <oleacc.h>
+#include <string>
 #include <string_view>
 #include <wrl/client.h>
 
@@ -109,5 +110,52 @@ inline void tip(HWND tips, HWND control, const wchar_t* text, bool update = fals
     tool.lpszText = const_cast<wchar_t*>(text);
     SendMessageW(tips, update ? TTM_UPDATETIPTEXTW : TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&tool));
 }
+
+// A short, non-activating result message when the palette is in the background.
+// The text is always an operation status, never clipboard or window contents.
+class ResultTip {
+public:
+    ~ResultTip() { hide(); }
+    HWND window() const { return tip_; }
+
+    void hide() {
+        if (tip_) DestroyWindow(tip_);
+        tip_ = nullptr;
+        text_.clear();
+    }
+
+    bool show(HWND panel, const std::wstring& text, int maxWidth, int gap) {
+        hide();
+        MONITORINFO monitor{sizeof(monitor)};
+        if (text.empty() || !GetMonitorInfoW(MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTOPRIMARY),
+                                              &monitor)) return false;
+        const auto& work = monitor.rcWork;
+        tip_ = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+            TOOLTIPS_CLASSW, nullptr, WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX | TTS_NOANIMATE | TTS_NOFADE,
+            0, 0, 0, 0, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+        if (!tip_) return false;
+        text_ = text;
+        TOOLINFOW tool{sizeof(tool)};
+        tool.hwnd = panel;
+        tool.uFlags = TTF_TRACK | TTF_ABSOLUTE | TTF_TRANSPARENT;
+        tool.uId = 1;
+        tool.lpszText = text_.data();
+        const auto data = reinterpret_cast<LPARAM>(&tool);
+        SendMessageW(tip_, TTM_SETMAXTIPWIDTH, 0, maxWidth);
+        if (!SendMessageW(tip_, TTM_ADDTOOLW, 0, data)) { hide(); return false; }
+        SendMessageW(tip_, TTM_TRACKPOSITION, 0, MAKELPARAM(work.right - maxWidth - gap, work.bottom - 4 * gap));
+        SendMessageW(tip_, TTM_TRACKACTIVATE, TRUE, data);
+        RECT bounds{};
+        GetWindowRect(tip_, &bounds);
+        const auto x = work.right - (bounds.right - bounds.left) - gap;
+        const auto y = work.bottom - (bounds.bottom - bounds.top) - gap;
+        SetWindowPos(tip_, HWND_TOPMOST, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+        return true;
+    }
+
+private:
+    HWND tip_ = nullptr;
+    std::wstring text_;
+};
 
 } // namespace clipnest::ui
