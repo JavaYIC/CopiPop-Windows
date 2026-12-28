@@ -106,6 +106,17 @@ void updateTests(const fs::path& root, bool live) {
     CHECK(!verifyUpdateFile(file, *parsed));
     writeFile(file, "abcd");
     CHECK(!verifyUpdateFile(file, *parsed));
+    auto signedAsset = *parsed;
+    CHECK(!verifyUpdateSignature(signedAsset));
+    signedAsset.signature = L"E7472BDE96DE2BA42AE655167EEE288A67B45C6F8FC4E359CB880903DCE93184AFB86E5F31B3A357FE10577351B03873EF9372BBA40C27CAD5E0DFA9053056FE";
+    CHECK(verifyUpdateSignature(signedAsset));
+    signedAsset.sha256[0] = L'0';
+    CHECK(!verifyUpdateSignature(signedAsset));
+    signedAsset.sha256 = parsed->sha256;
+    signedAsset.signature[7] = signedAsset.signature[7]==L'1' ? L'2' : L'1';
+    CHECK(!verifyUpdateSignature(signedAsset));
+    signedAsset.signature.pop_back();
+    CHECK(!verifyUpdateSignature(signedAsset));
     auto release = *parsed;
     release.downloadUrl = L"https://example.org/CopiPop.exe";
     CHECK(!safeDownloadUrl(release) && downloadUpdate(release).empty());

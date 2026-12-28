@@ -11,9 +11,14 @@ static int notification(HWND, const wchar_t*, const wchar_t*, UINT flags) {
     return IDOK;
 }
 
+// Only synthetic fixtures are built on CI. No signing key is available to them.
+// The real pinned key and signature are exercised separately in update_checks.
+#include "../src/update_install.h"
+#define verifyUpdateSignature(release) ((release).signature == L"synthetic")
 #define MessageBoxW notification
 #include "../src/update_install.cpp"
 #undef MessageBoxW
+#undef verifyUpdateSignature
 
 int WINAPI wWinMain(_In_ HINSTANCE, _In_opt_ HINSTANCE, _In_ PWSTR args, _In_ int) {
     namespace fs = std::filesystem;
@@ -29,7 +34,7 @@ int WINAPI wWinMain(_In_ HINSTANCE, _In_opt_ HINSTANCE, _In_ PWSTR args, _In_ in
     if (command.find(cleanupArgument) != 0) {
         if (!validDigest(command)) return 12;
         const auto next = root / L"new.exe";
-        const UpdateRelease release{L"0.0.2", {}, std::wstring(command), fs::file_size(next)};
+        const UpdateRelease release{L"0.0.2", {}, std::wstring(command), fs::file_size(next), L"synthetic"};
         return launchUpdateInstaller(next, release) ? 0 : 13;
     }
     const auto version = copipopVersion(self);

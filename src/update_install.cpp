@@ -166,7 +166,7 @@ std::optional<Version> copipopVersion(const fs::path& file) {
 
 bool newBuildIsValid(const fs::path& original, const fs::path& candidate, const UpdateRelease& release) {
     const auto expected = parseVersion(release.version);
-    if (!expected || !validDigest(release.sha256) || !release.size || release.size > maxUpdateBytes)
+    if (!expected || !validDigest(release.sha256) || !verifyUpdateSignature(release) || !release.size || release.size > maxUpdateBytes)
         return false;
     const auto installed = copipopVersion(original);
     return installed && *expected > *installed && plainPath(candidate) && verifyUpdateFile(candidate, release) &&
@@ -385,7 +385,7 @@ bool launchUpdateInstaller(const fs::path& downloadedFile, const UpdateRelease& 
     }
     const auto arguments = std::wstring(applyArgument) + L" " + handleText(original.get()) + L" " +
         handleText(ready.get()) + L" " + release.version + L" " + release.sha256 + L" " +
-        std::to_wstring(release.size);
+        std::to_wstring(release.size) + L" " + release.signature;
     const HANDLE inherited[]{original.get(), ready.get()};
     const auto launched = startProcess(helper, arguments, inherited, std::size(inherited));
     if (launched.valid()) {
@@ -445,12 +445,12 @@ std::optional<int> handleUpdateCommand() {
         return std::nullopt;
     }
     if (mode != applyArgument) return std::nullopt;
-    if (count != 7) return 1;
+    if (count != 8) return 1;
     const Handle original(parseHandle(argv[2]));
     const Handle ready(parseHandle(argv[3]));
     const auto size = parseUnsigned(argv[6], maxUpdateBytes);
     if (!original.valid() || !ready.valid() || !size || *size == 0) return 1;
-    return apply(original, ready, UpdateRelease{argv[4], {}, argv[5], *size});
+    return apply(original, ready, UpdateRelease{argv[4], {}, argv[5], *size, argv[7]});
 }
 
 } // namespace clipnest

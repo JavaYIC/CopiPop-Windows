@@ -7,4 +7,7 @@
 *.clipnest
 *.copipop
 *.user
+*.pfx
+*.p12
+*.key
 /.vs/

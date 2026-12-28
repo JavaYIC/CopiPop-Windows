@@ -1,5 +1,6 @@
 #include "update_network.h"
 #include "update_version.h"
+#include "release_key.h"
 
 #include <windows.h>
 #include <bcrypt.h>
@@ -52,9 +53,10 @@ int hexDigit(wchar_t ch)
     return -1;
 }
 
-std::optional<Digest> parseDigest(std::wstring_view text)
+template<size_t Length>
+std::optional<std::array<UCHAR,Length>> parseHex(std::wstring_view text)
 {
-    Digest result{};
+    std::array<UCHAR,Length> result{};
     if (text.size() != result.size() * 2)
         return {};
     for (size_t i = 0; i < result.size(); ++i) {
@@ -65,6 +67,10 @@ std::optional<Digest> parseDigest(std::wstring_view text)
         result[i] = static_cast<UCHAR>(high * 16 + low);
     }
     return result;
+}
+
+std::optional<Digest> parseDigest(std::wstring_view text) {
+    return parseHex<32>(text);
 }
 
 std::wstring assetUrl(std::wstring_view version)
@@ -376,6 +382,42 @@ bool safeDownloadUrl(const UpdateRelease& update)
 
 }  // namespace
 
+bool verifyUpdateSignature(const UpdateRelease& release)
+{
+    auto digest = parseDigest(release.sha256);
+    auto signature = parseHex<64>(release.signature);
+    auto blob = parseHex<72>(updates::signingKey);
+    if (!digest || !signature || !blob) return false;
+    BCRYPT_ALG_HANDLE algorithm = nullptr;
+    if (BCryptOpenAlgorithmProvider(&algorithm,BCRYPT_ECDSA_P256_ALGORITHM,nullptr,0)<0) return false;
+    BCRYPT_KEY_HANDLE key = nullptr;
+    const bool verified =
+        BCryptImportKeyPair(algorithm,nullptr,BCRYPT_ECCPUBLIC_BLOB,&key,blob->data(),72,0)>=0 &&
+        BCryptVerifySignature(key,nullptr,digest->data(),32,signature->data(),64,0)>=0;
+    if (key) BCryptDestroyKey(key);
+    BCryptCloseAlgorithmProvider(algorithm,0);
+    return verified;
+}
+
+// Derive the detached signature URL from the already validated GitHub asset.
+// Never follow a second download URL supplied by arbitrary release metadata.
+static bool fetchSignature(UpdateRelease& update)
+{
+    HttpRequest request;
+    if (!safeDownloadUrl(update) || !request.open(update.downloadUrl+L".sig",true)) return false;
+    std::array<char,129> data{};
+    DWORD total = 0;
+    while (total < data.size()) {
+        DWORD count = 0;
+        if (!request.read(data.data()+total,static_cast<DWORD>(data.size())-total,count)) return false;
+        if (!count) break;
+        total += count;
+    }
+    if (total!=128) return false;
+    update.signature.assign(data.data(),data.data()+total);
+    return verifyUpdateSignature(update);
+}
+
 std::optional<UpdateRelease> checkForUpdate(std::wstring_view installedVersion)
 {
     HttpRequest request;
@@ -388,8 +430,11 @@ std::optional<UpdateRelease> checkForUpdate(std::wstring_view installedVersion)
         if (!request.read(buffer.data(), static_cast<DWORD>(buffer.size()), received) ||
             received > maxMetadataBytes - metadata.size())
             return {};
-        if (!received)
-            return parseLatestRelease(metadata, installedVersion);
+        if (!received) {
+            auto update = parseLatestRelease(metadata, installedVersion);
+            if (!update || !fetchSignature(*update)) return {};
+            return update;
+        }
         metadata.append(buffer.data(), received);
     }
 }
@@ -397,7 +442,7 @@ std::optional<UpdateRelease> checkForUpdate(std::wstring_view installedVersion)
 std::filesystem::path downloadUpdate(const UpdateRelease& release)
 {
     const auto digest = parseDigest(release.sha256);
-    if (!digest || release.size == 0 || release.size > maxUpdateBytes || !safeDownloadUrl(release))
+    if (!digest || release.size == 0 || release.size > maxUpdateBytes || !safeDownloadUrl(release) || !verifyUpdateSignature(release))
         return {};
     HttpRequest request;
     if (!request.open(release.downloadUrl, true))
