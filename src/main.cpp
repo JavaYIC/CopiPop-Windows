@@ -17,6 +17,8 @@
 #include "dialog.h"
 #include "favorites.h"
 #include "group_tree.h"
+#include "list_scroll.h"
+#include <unordered_map>
 #include "markdown.h"
 #include "sea_badges.h"
 #include "store.h"
@@ -278,6 +280,7 @@ struct HistoryRow {
     bool pinned;
     Kind kind;
     sea::Badge badge;
+    uint64_t revision;
 };
 
 struct HistoryViewport {
@@ -445,6 +448,8 @@ private:
     Kind previewKind_ = Kind::Text;
     std::vector<std::wstring> folders_, sources_;
     std::vector<HistoryRow> visible_;
+    std::wstring rowDate_;
+    bool rowsAreFavorites_ = false;
     HistoryViewport historyViewport_;
     std::vector<uint64_t> queue_;
     size_t queuePosition_ = 0;
@@ -1334,17 +1339,9 @@ bool App::scrollHistory(WPARAM wParam) {
     const int top = static_cast<int>(SendMessageW(list_, LB_GETTOPINDEX, 0, 0));
     const int shown = top * rowHeight + historyViewport_.rowOffset;
     const int delta = -GET_WHEEL_DELTA_WPARAM(wParam);
-    const int64_t step = lines == WHEEL_PAGESCROLL || (keys & (MK_CONTROL | MK_SHIFT)) ?
-        page : static_cast<int64_t>(lines) * rowHeight;
-
-    auto& remainder = historyViewport_.wheelRemainder;
-    if (delta * remainder < 0) remainder = 0;
-    const int64_t units = delta * step + remainder;
-    const int pixels = static_cast<int>(std::clamp<int64_t>(units / WHEEL_DELTA, -page, page));
-    const int position = std::clamp((std::min)(shown, limit) + pixels, 0, limit);
-    const bool atEdge = (position == 0 && units < 0) || (position == limit && units > 0);
-    remainder = atEdge ? 0 : static_cast<int>(units % WHEEL_DELTA);
-
+    const auto step = lines == WHEEL_PAGESCROLL || (keys & (MK_CONTROL | MK_SHIFT)) ? page :
+        static_cast<int>((std::min)(static_cast<int64_t>(lines) * rowHeight, static_cast<int64_t>(INT_MAX)));
+    const int position = wheelPosition(shown, limit, step, delta, historyViewport_.wheelRemainder);
     if (position != shown) {
         historyViewport_.rowOffset = position % rowHeight;
         if (position / rowHeight != top) SendMessageW(list_, LB_SETTOPINDEX, position / rowHeight, 0);
@@ -1785,14 +1782,51 @@ void App::rebuildList(uint64_t focus) {
             featuredCount_ = static_cast<size_t>(rest - matches.begin());
         }
     }
+    // Keep native rows in order whenever possible. In the common case one
+    // insert and at most one removal replace a complete reset of the listbox.
+    std::unordered_map<uint64_t, size_t> desired;
+    desired.reserve(matches.size());
+    for (size_t i = 0; i < matches.size(); ++i) desired.emplace(matches[i]->id, i);
+    std::vector<int> kept(matches.size(), -1);
+    size_t cursor = 0, retained = 0;
+    for (size_t i = 0; i < visible_.size(); ++i) {
+        const auto found = desired.find(visible_[i].id);
+        if (found == desired.end() || found->second < cursor || visible_[i].title != matches[found->second]->title) continue;
+        kept[found->second] = static_cast<int>(i);
+        cursor = found->second + 1;
+        ++retained;
+    }
     SendMessageW(list_, WM_SETREDRAW, FALSE, 0);
-    SendMessageW(list_, LB_RESETCONTENT, 0, 0);
-    visible_.clear();
-    visible_.reserve(matches.size());
+    const auto edits = visible_.size() + matches.size() - 2 * retained;
+    const bool reset = edits > 64 || SendMessageW(list_, LB_GETCOUNT, 0, 0) != static_cast<LRESULT>(visible_.size());
+    if (reset) {
+        SendMessageW(list_, LB_RESETCONTENT, 0, 0);
+        SendMessageW(list_, LB_INITSTORAGE, matches.size(), 0);
+    } else {
+        SendMessageW(list_, LB_SETSEL, FALSE, -1);
+        for (size_t i = visible_.size(); i-- > 0;) {
+            const auto found = desired.find(visible_[i].id);
+            if (found == desired.end() || kept[found->second] != static_cast<int>(i))
+                SendMessageW(list_, LB_DELETESTRING, i, 0);
+        }
+    }
+    std::vector<HistoryRow> rows;
+    rows.reserve(matches.size());
     const auto today = formatTime(now, L"%Y-%m-%d");
-    for (const auto* item : matches) {
-        const auto index = SendMessageW(list_, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(item->title.c_str()));
-        if (index < 0) break;
+    const bool reuse = today == rowDate_ && favoritesOnly_ == rowsAreFavorites_;
+    rowDate_ = today;
+    rowsAreFavorites_ = favoritesOnly_;
+    for (size_t i = 0; i < matches.size(); ++i) {
+        const auto* item = matches[i];
+        const auto index = static_cast<int>(i);
+        if ((reset || kept[i] < 0) &&
+            SendMessageW(list_, LB_INSERTSTRING, i, reinterpret_cast<LPARAM>(item->title.c_str())) < 0) break;
+        if (std::binary_search(original.begin(), original.end(), item->id))
+            SendMessageW(list_, LB_SETSEL, TRUE, index);
+        if (reuse && kept[i] >= 0 && visible_[kept[i]].revision == item->revision) {
+            rows.push_back(std::move(visible_[kept[i]]));
+            continue;
+        }
         std::wstring subtitle;
         if (favoritesOnly_ && (item->kind == Kind::Markdown || item->kind == Kind::Text || item->kind == Kind::RichText)) {
             subtitle = sea::subtitle(*item);
@@ -1805,10 +1839,9 @@ void App::rebuildList(uint64_t focus) {
             }
         }
         const auto badge = item->kind == Kind::Markdown ? sea::noteBadge(*item) : badgeFor(item->kind);
-        visible_.push_back({item->id, item->title, std::move(subtitle), item->pinned, item->kind, badge});
-        if (std::binary_search(original.begin(), original.end(), item->id))
-            SendMessageW(list_, LB_SETSEL, TRUE, index);
+        rows.push_back({item->id, item->title, std::move(subtitle), item->pinned, item->kind, badge, item->revision});
     }
+    visible_.swap(rows);
     if (!visible_.empty()) {
         const auto focused = std::find_if(visible_.begin(), visible_.end(),
                                           [focus](const HistoryRow& row) { return row.id == focus; });
@@ -2867,11 +2900,23 @@ void App::restoreFavoriteScroll() {
 }
 
 void App::refreshLibrary() {
+    const auto top = static_cast<size_t>(SendMessageW(list_, LB_GETTOPINDEX, 0, 0));
+    const auto offset = historyViewport_.rowOffset;
+    const auto anchor = !favoritesOnly_ && (top || offset) && top < visible_.size() ? visible_[top].id : 0;
     contentDirty_ = false;
     if (favoritesOnly_) rememberFavorites();
     rebuildCollections();
     rebuildList();
     if (favoritesOnly_) restoreFavoriteScroll();
+    else if (anchor) {
+        const auto match = std::find_if(visible_.begin(), visible_.end(), [anchor](const HistoryRow& row) {
+            return row.id == anchor;
+        });
+        if (match != visible_.end()) {
+            SendMessageW(list_, LB_SETTOPINDEX, match - visible_.begin(), 0);
+            historyViewport_.rowOffset = offset;
+        }
+    }
 }
 
 void App::selectPage(Page page, bool newest) {

@@ -429,6 +429,7 @@ static void bulkRecovery(const fs::path& root) {
         CHECK(db.syncFavorites(changed) && db.items().size() == 301);
         auto history = note(L"history", L"ordinary", false);
         for (int i = 0; i < 300; ++i) CHECK(db.add(history, makeTextPayload(history.text)));
+        CHECK(db.lastRowsRead() == 1);
         CHECK(db.setFavoritePin(1, true) && db.saveShortcut(4, 1));
         fs::rename(group, root / L"offline");
         CHECK(db.syncFavorites(changed) && changed && db.heldCount() == 301);
@@ -448,7 +449,12 @@ static void bulkRecovery(const fs::path& root) {
     CHECK(db.recoverFavorites(db.recoveryItems(), true));
     CHECK(db.heldCount() == 0 && db.items().size() == 601 && db.recoveryItems().size() == 300);
     for (uint64_t i = 1; i <= 601; ++i) CHECK(db.find(i));
+    const auto firstGeneration = lookup(db, 1).revision;
     CHECK(db.capture(note(L"new", L"different", false), makeTextPayload(L"different")));
+    CHECK(db.lastRowsRead() == 1 && lookup(db, 1).revision == firstGeneration);
+    CHECK(!db.find(302) && db.find(602));
+    CHECK(db.capture(note(L"newest", L"different", false), makeTextPayload(L"different")));
+    CHECK(db.lastRowsRead() == 1 && db.items().front().id == 602);
     for (uint64_t i = 1; i <= 301; ++i) CHECK(db.find(i));
     CHECK(db.items().size() == 601);
     CHECK(db.recoverFavorites({db.recoveryItems().back()}));

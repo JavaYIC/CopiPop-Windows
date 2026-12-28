@@ -34,6 +34,11 @@ struct RecoveryItem {
     std::wstring excerpt;
 };
 
+struct ChangeSet {
+    std::set<uint64_t> ids;
+    bool full = false;
+};
+
 class Store {
 public:
     explicit Store(std::filesystem::path folder);
@@ -69,6 +74,8 @@ public:
     bool moveFavorites(const std::vector<uint64_t>& ids, const std::wstring& target);
     const std::vector<Clip>& items() const noexcept { return items_; }
     const Clip* find(uint64_t id) const;
+    bool applyChanges(const ChangeSet& delta);
+    size_t lastRowsRead() const noexcept { return lastRowsRead_; }
     uint64_t revision() const noexcept { return revision_; }
     bool capture(Clip clip, Payload payload, uint64_t* savedId = nullptr);
     bool add(Clip clip, Payload payload, uint64_t* savedId = nullptr);
@@ -97,7 +104,11 @@ private:
     bool restoreVersion(NoteChanges& files, uint64_t id, int64_t version);
     bool recoveryPending_ = false, recoveryConflict_ = false;
     bool checkFileRecovery();
+    void watchChanges();
     bool refresh();
+    std::set<uint64_t> dirty_;
+    bool fullRefresh_ = true;
+    size_t lastRowsRead_ = 0;
     bool materializeNotes(NoteChanges& files, bool all);
     using NoteStamps = std::map<int64_t, std::wstring>;
     bool reconcileNotes(NoteChanges& files, std::vector<std::wstring>& groups, bool& changed, bool& complete,

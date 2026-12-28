@@ -310,6 +310,16 @@ struct AppTests {
     }
 
     void interactionChecks() {
+        // Four combined notches must travel exactly as far as four separate messages.
+        int remainder = 0, split = 0;
+        const auto limit = 10000 * historyRowHeight;
+        for (int i = 0; i != 4; ++i) split = wheelPosition(split, limit, 3 * historyRowHeight, 120, remainder);
+        CHECK(split == 12 * historyRowHeight);
+        CHECK(wheelPosition(0, limit, 3 * historyRowHeight, 480, remainder) == split);
+        CHECK(wheelPosition(split, limit, 3 * historyRowHeight, -480, remainder) == 0);
+        CHECK(wheelPosition(0, limit, 1, 60, remainder) == 0 && remainder == 60);
+        CHECK(wheelPosition(0, limit, 1, 60, remainder) == 1 && remainder == 0);
+        CHECK(wheelPosition(limit - 5, limit, 200, 480, remainder) == limit && !remainder);
         const auto first = app.find(4)->text;
         SetFocus(app.history_);
         MSG tab{app.history_, WM_KEYDOWN, VK_TAB};

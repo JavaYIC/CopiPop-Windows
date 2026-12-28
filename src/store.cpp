@@ -12,6 +12,8 @@
 
 #include <algorithm>
 #include <array>
+#include <algorithm>
+#include <iterator>
 #include <chrono>
 #include <climits>
 #include <cstring>
@@ -295,6 +297,7 @@ bool Store::open() {
                 if (path.is_absolute()) favorites_ = path;
             }
             if (checkFileRecovery()) expireRecovery();
+            watchChanges();
             return true;
         }
     }
@@ -380,21 +383,64 @@ bool Store::setFavoritePin(uint64_t id, bool enabled) {
     return row && row.bind(1, static_cast<int64_t>(id)) && row.step() == SQLITE_DONE;
 }
 
+void Store::watchChanges() {
+    sqlite3_update_hook(db_, [](void* self, int, const char*, const char* table, sqlite3_int64 id) noexcept {
+        // Rolled-back rows are harmless: re-read their committed state after
+        // the next success. Never propagate C++ exceptions through SQLite.
+        if (std::strcmp(table, "clips") && std::strcmp(table, "favorite_trash")) return;
+        auto& store = *static_cast<Store*>(self);
+        if (store.fullRefresh_) return;
+        try { store.dirty_.insert(static_cast<uint64_t>(id)); }
+        catch (...) { store.fullRefresh_ = true; }
+    }, this);
+}
+
+bool Store::applyChanges(const ChangeSet& delta) {
+    fullRefresh_ |= delta.full;
+    dirty_.insert(delta.ids.begin(), delta.ids.end());
+    return refresh();
+}
+
 bool Store::refresh() {
-    const auto select = std::string("SELECT ") + Columns +
-        " FROM clips WHERE id NOT IN (SELECT clip_id FROM favorite_trash WHERE hidden=1) ORDER BY copied DESC,id DESC";
+    if (!fullRefresh_ && dirty_.empty()) return true;
+    const bool all = fullRefresh_ || dirty_.size() > 256;
+    auto select = std::string("SELECT ") + Columns + " FROM clips WHERE "
+        "NOT EXISTS (SELECT 1 FROM favorite_trash WHERE clip_id=clips.id AND hidden=1)";
+    if (!all) {
+        select += " AND id IN (";
+        for (auto id : dirty_) select += std::to_string(id) + ",";
+        select.back() = ')';
+    }
+    select += " ORDER BY copied DESC,id DESC";
     Statement row(db_, select.c_str());
     if (!row) return false;
     std::vector<Clip> next;
-    next.reserve(items_.size());
+    next.reserve(all ? items_.size() : dirty_.size());
     int result = SQLITE_DONE;
-    while ((result = row.step()) == SQLITE_ROW) next.push_back(readClip(row));
+    while ((result = row.step()) == SQLITE_ROW) {
+        auto& item = next.emplace_back(readClip(row));
+        item.revision = revision_ + 1;
+    }
     if (result != SQLITE_DONE) return false;
-    std::unordered_map<uint64_t, size_t> positions;
-    positions.reserve(next.size());
-    for (size_t i = 0; i < next.size(); ++i) positions.emplace(next[i].id, i);
-    positions_.swap(positions);
-    items_.swap(next);
+    lastRowsRead_ = next.size();
+    if (all) {
+        items_.swap(next);
+        positions_.clear();
+    } else {
+        for (auto id : dirty_) positions_.erase(id);
+        items_.erase(std::remove_if(items_.begin(), items_.end(), [this](const Clip& clip) {
+            return dirty_.count(clip.id) != 0;
+        }), items_.end());
+        const auto first = items_.size();
+        items_.insert(items_.end(), std::make_move_iterator(next.begin()), std::make_move_iterator(next.end()));
+        std::inplace_merge(items_.begin(), items_.begin() + first, items_.end(), [](const Clip& a, const Clip& b) {
+            return a.copied != b.copied ? a.copied > b.copied : a.id > b.id;
+        });
+    }
+    positions_.reserve(items_.size());
+    for (size_t i = 0; i < items_.size(); ++i) positions_[items_[i].id] = i;
+    dirty_.clear();
+    fullRefresh_ = false;
     ++revision_;
     return true;
 }

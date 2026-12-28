@@ -30,6 +30,7 @@ struct Clip {
     std::wstring tags;
     std::wstring keyword;
     bool pinned = false;
+    uint64_t revision = 0; // Local display cache generation. Never serialized.
 };
 
 }  // namespace clipnest
