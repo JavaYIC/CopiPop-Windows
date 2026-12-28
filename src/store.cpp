@@ -2,6 +2,7 @@
 #include "clipboard.h"
 #include "favorites.h"
 #include "store_sql.h"
+#include "note_snapshot.h"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -714,7 +715,7 @@ bool Store::adoptNote(const std::filesystem::path& path, const std::wstring& bod
 }
 
 bool Store::reconcileNotes(NoteChanges& edits, std::vector<std::wstring>& groups, bool& changed, bool& complete,
-                           NoteStamps& nextRead) {
+                           NoteStamps& nextRead, NoteSnapshot& snapshot) {
     namespace fs = std::filesystem;
     std::map<int64_t, const Clip*> byId;
     for (const auto& clip : items_)
@@ -759,35 +760,21 @@ bool Store::reconcileNotes(NoteChanges& edits, std::vector<std::wstring>& groups
         note.key = noteIdentity(next);
         changed = true;
     }
+    // Legacy migrations above may have changed the tree since observation.
+    if (changed) snapshot = scanNotes(favorites_);
+    if (!snapshot.index || snapshot.index->root != favorites_) return false;
+    const auto& observed = *snapshot.index;
+    groups = observed.groups;
     struct File { fs::path path, relative; std::wstring key; bool claimed = false; };
     std::vector<File> files;
     std::map<std::wstring, size_t> identities;
-    std::map<fs::path, std::wstring> stamps;
-    std::error_code error;
-    for (fs::recursive_directory_iterator it(favorites_, error), end; !error && it != end; it.increment(error)) {
-        const auto& path = it->path();
-        const auto attrs = GetFileAttributesW(path.c_str());
-        if (attrs == INVALID_FILE_ATTRIBUTES) return false; // Incomplete snapshot. Retry.
-        if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) { it.disable_recursion_pending(); continue; }
-        const auto relative = path.lexically_relative(favorites_);
-        if (attrs & FILE_ATTRIBUTE_DIRECTORY) {
-            if (!validGroup(relative.native())) it.disable_recursion_pending();
-            else groups.push_back(relative.native());
-            continue;
-        }
-        if (_wcsicmp(path.extension().c_str(), L".md") != 0) continue;
-        std::wstring stamp;
-        auto key = noteIdentity(path, &stamp);
-        stamps.emplace(relative, std::move(stamp));
-        if (!key.empty()) {
-            auto [pos, unique] = identities.emplace(key, files.size());
+    for (const auto& [relative, entry] : observed.files) {
+        if (!entry.identity.empty()) {
+            auto [pos, unique] = identities.emplace(entry.identity, files.size());
             if (!unique) pos->second = SIZE_MAX; // Ambiguous hard links.
         }
-        files.push_back({path, relative, std::move(key)});
+        files.push_back({favorites_ / relative, relative, entry.identity});
     }
-    if (error) return false;
-
-    std::sort(groups.begin(), groups.end());
     // Resolve all file identities before looking at names. This also handles
     // exchanging the names of two different files, even with identical bodies.
     for (auto& note : notes) {
@@ -798,29 +785,34 @@ bool Store::reconcileNotes(NoteChanges& edits, std::vector<std::wstring>& groups
         note.match = &file.relative;
         file.claimed = true;
     }
+    // Editors often replace a file on save. Index the remaining names
+    // once instead of repeatedly scanning the entire folder.
+    const auto lessName = [](const fs::path& a, const fs::path& b) {
+        return CompareStringOrdinal(a.c_str(), -1, b.c_str(), -1, TRUE) == CSTR_LESS_THAN;
+    };
+    std::map<fs::path, File*, decltype(lessName)> available(lessName);
+    for (auto& file : files)
+        if (!file.claimed && !available.emplace(file.relative, &file).second) return false;
     for (auto& note : notes) {
         if (note.match) continue;
-        // Editors frequently replace a file on save, changing its identity.
-        for (auto& file : files) {
-            if (file.claimed || CompareStringOrdinal(file.relative.c_str(), -1,
-                    note.name.c_str(), -1, TRUE) != CSTR_EQUAL) continue;
-            note.match = &file.relative;
-            file.claimed = true;
-            if (file.key != note.key && !recordIdentity(note.id, file.path)) return false;
-            break;
-        }
+        const auto slot = available.find(note.name);
+        if (slot == available.end()) continue;
+        auto& file = *slot->second;
+        note.match = &file.relative;
+        file.claimed = true;
+        if (file.key != note.key && !recordIdentity(note.id, file.path)) return false;
+        available.erase(slot);
     }
 
     // Some sync clients move by copy + delete, changing the file ID. Match
     // orphaned files by body only when unique in both directions. For modern
     // entries also require the same filename to avoid unrelated text matches.
-    const bool unclaimed = std::any_of(files.begin(), files.end(), [](const File& f) { return !f.claimed; });
+    std::set<fs::path> unclaimed;
+    for (const auto& pair : available) unclaimed.insert(pair.first.filename());
     std::map<std::wstring, Note*> legacy;
     for (auto& note : notes) {
-        if (!unclaimed || note.match) continue;
-        if (!note.key.empty() && std::none_of(files.begin(), files.end(), [&](const File& f) {
-            return !f.claimed && fs::path(note.name).filename() == f.relative.filename();
-        })) continue;
+        if (unclaimed.empty() || note.match) continue;
+        if (!note.key.empty() && !unclaimed.count(fs::path(note.name).filename())) continue;
         Payload payload;
         if (readPayload(note.clip->id, payload) != PayloadRead::Loaded) continue;
         auto [pos, unique] = legacy.emplace(noteBody(*note.clip, payload), &note);
@@ -829,7 +821,7 @@ bool Store::reconcileNotes(NoteChanges& edits, std::vector<std::wstring>& groups
     if (!legacy.empty()) {
         for (auto& file : files) {
             std::wstring body;
-            if (file.claimed || !readNote(file.path, body)) continue;
+            if (file.claimed || !snapshot.read(file.relative, body)) continue;
             auto found = legacy.find(body);
             if (found == legacy.end() || !found->second) continue;
             auto& note = *found->second;
@@ -839,7 +831,8 @@ bool Store::reconcileNotes(NoteChanges& edits, std::vector<std::wstring>& groups
         }
         for (const auto& note : notes) {
             if (!note.match) continue;
-            for (auto& file : files) if (note.match == &file.relative) file.claimed = true;
+            const auto it = available.find(*note.match);
+            if (it != available.end()) it->second->claimed = true;
         }
     }
 
@@ -860,6 +853,8 @@ bool Store::reconcileNotes(NoteChanges& edits, std::vector<std::wstring>& groups
         [](const Note& note) { return !note.match; }));
     // A folder move or cloud placeholder must not look like a series of ordinary deletes.
     const bool bulk = absentCount >= 5 || (absentCount >= 3 && absentCount * 2 >= notes.size());
+    std::set<fs::path, decltype(lessName)> occupied(lessName);
+    if (absentCount) for (const auto& note : notes) if (note.match) occupied.insert(*note.match);
     bool blockingRename = false;
     for (const auto& note : notes) {
         if (note.match) {
@@ -874,10 +869,7 @@ bool Store::reconcileNotes(NoteChanges& edits, std::vector<std::wstring>& groups
         const auto since = previous == missingSince_.end() ? now : previous->second;
         const auto path = favoriteFile(note.id);
         if (path.empty()) { complete = false; continue; }
-        const bool replacedByRename = std::any_of(notes.begin(), notes.end(), [&](const Note& other) {
-            return other.match && CompareStringOrdinal(other.match->c_str(), -1,
-                note.name.c_str(), -1, TRUE) == CSTR_EQUAL;
-        });
+        const bool replacedByRename = occupied.count(note.name) != 0;
         const auto attrs = GetFileAttributesW(path.c_str());
         const auto reason = GetLastError();
         if (!replacedByRename && (attrs != INVALID_FILE_ATTRIBUTES ||
@@ -943,7 +935,7 @@ bool Store::reconcileNotes(NoteChanges& edits, std::vector<std::wstring>& groups
     int64_t count = -1, bytes = 0;
     for (const auto& note : notes) {
         if (!note.match || !isTextNote(*note.clip)) continue;
-        const auto& stamp = stamps.at(*note.match);
+        const auto& stamp = observed.files.at(*note.match).stamp;
         const auto previous = lastRead_.find(note.id);
         if (!stamp.empty() && previous != lastRead_.end() && previous->second == stamp) {
             nextRead.emplace(note.id, stamp);
@@ -951,7 +943,7 @@ bool Store::reconcileNotes(NoteChanges& edits, std::vector<std::wstring>& groups
         }
         std::wstring body;
         Payload old;
-        if (!readNote(favorites_ / *note.match, body) ||
+        if (!snapshot.read(*note.match, body) ||
             readPayload(note.id, old) != PayloadRead::Loaded) {
             complete = false;
             syncProblem_ = L"无法读取 " + note.match->wstring() + L"，请检查文件占用、大小或编码。";
@@ -999,7 +991,7 @@ bool Store::reconcileNotes(NoteChanges& edits, std::vector<std::wstring>& groups
         if (count < 0 && !storageUsage(db_, count, bytes)) return false;
         if (count >= MaxClips) { complete = false; syncProblem_ = L"记录已达上限，未导入 " + file.relative.wstring(); break; }
         std::wstring body;
-        if (!readNote(file.path, body)) {
+        if (!snapshot.read(file.relative, body)) {
             complete = false;
             syncProblem_ = L"无法读取 " + file.relative.wstring() + L"，请检查文件占用、大小或 UTF-8 编码。";
             continue;
@@ -1012,7 +1004,7 @@ bool Store::reconcileNotes(NoteChanges& edits, std::vector<std::wstring>& groups
             continue;
         }
         if (!adoptNote(file.path, body, encoded)) return false;
-        const auto& stamp = stamps.at(file.relative);
+        const auto& stamp = observed.files.at(file.relative).stamp;
         if (!stamp.empty()) nextRead.emplace(sqlite3_last_insert_rowid(db_), stamp);
         ++count;
         bytes += size;
@@ -1042,19 +1034,30 @@ bool Store::checkFileRecovery() {
     return !recoveryPending_;
 }
 
-bool Store::syncFavorites(bool& changed, bool forceRead) {
+bool Store::syncFavorites(bool& changed, bool forceRead, NoteSnapshot* observed) {
     changed = false;
     syncProblem_.clear();
     if (forceRead) lastRead_.clear();
     if (!db_ || (recoveryPending_ && !checkFileRecovery()) || !ensureFavoritesFolder()) return false;
+    NoteSnapshot local;
+    if (!observed) {
+        local = scanNotes(favorites_);
+        observed = &local;
+    }
+    if (!observed->index || observed->index->root != favorites_) {
+        syncProblem_ = L"收藏目录读取不完整，本次未处理删除，稍后重试。";
+        return false;
+    }
     bool ok = true;
     std::vector<std::wstring> groups;
     NoteStamps nextRead;
     {
         Transaction tx(db_);
         NoteChanges files(favorites_, db_);
-        if (!tx || !materializeNotes(files, false) ||
-            !reconcileNotes(files, groups, changed, ok, nextRead) || !tx.commit()) {
+        const auto before = sqlite3_total_changes(db_);
+        if (!tx || !materializeNotes(files, false)) return false;
+        if (sqlite3_total_changes(db_) != before) *observed = scanNotes(favorites_);
+        if (!reconcileNotes(files, groups, changed, ok, nextRead, *observed) || !tx.commit()) {
             changed = false;
             return false;
         }

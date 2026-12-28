@@ -235,6 +235,33 @@ struct AppTests {
         CHECK(!app.imagePending_ && !app.longSearch_.pending());
     }
 
+    void liveFolderChecks() {
+        ShowWindow(window, SW_SHOW);
+        app.watchNotes();
+        const auto ready = [&] {
+            const auto until = GetTickCount64() + 5000;
+            do {
+                app.syncNotes(false);
+                qa::pump();
+                if (!app.needsScan_ && !app.scanPending_ && app.noteIndex_ && !app.notesWatch_.signalled()) break;
+                Sleep(5);
+            } while (GetTickCount64() < until);
+            return app.noteIndex_ && !app.scanPending_;
+        };
+        CHECK(ready());
+        const auto file = app.store_.favoritesFolder() / L"watch.md";
+        qa::writeFile(file, "first");
+        CHECK(ready() && app.visible_.size() == 1);
+        const auto id = app.current();
+        CHECK(id && app.find(id)->text == L"first");
+        qa::writeFile(file, "during scan");
+        app.syncNotes(false);
+        qa::writeFile(file, "last version");
+        CHECK(ready() && app.find(id)->text == L"last version");
+        std::filesystem::rename(file, app.store_.favoritesFolder() / L"rename.md");
+        CHECK(ready() && app.current() == id && app.visible_.size() == 1 && app.find(id)->title == L"rename");
+    }
+
     void longSearchChecks() {
         command(historyId);
         Clip clip;
@@ -1195,6 +1222,16 @@ struct AppTests {
 namespace qa {
 void uiTests(const fs::path& root, const fs::path& snapshots) {
     const auto instance = GetModuleHandleW(nullptr);
+    {
+        clipnest::App app(root / L"watch");
+        CHECK(app.open());
+        const auto window = app.create(instance);
+        CHECK(window != nullptr);
+        clipnest::AppTests{app, snapshots, window}.liveFolderChecks();
+        DestroyWindow(window);
+        CHECK(UnregisterClassW(clipnest::windowClass, instance));
+        pump();
+    }
     for (const bool reopened : {false, true}) {
         clipnest::App app(root / L"ui");
         CHECK(app.open());

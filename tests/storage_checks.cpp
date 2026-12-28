@@ -3,6 +3,8 @@
 #include "../src/favorites.h"
 #include "../src/store.h"
 #include "../src/history_writer.h"
+#include "../src/note_snapshot.h"
+#include "../src/note_watch.h"
 #include <algorithm>
 #include <cstring>
 #include <shellapi.h>
@@ -23,6 +25,57 @@ static Clip note(std::wstring title, std::wstring text, bool pinned = true) {
 static Clip lookup(const Store& db, uint64_t id) {
     for (const auto& c : db.items()) if (c.id == id) return c;
     throw std::runtime_error("missing test clip");
+}
+
+static void noteChanges(const fs::path& path) {
+    Store db(path);
+    CHECK(db.open());
+    const auto root = db.favoritesFolder();
+    const auto group = root / L"docs";
+    CHECK(fs::create_directories(group));
+    for (int i = 0; i < 100; ++i) writeFile(group / (std::to_wstring(i) + L".md"), "old");
+    auto scan = scanNotes(root);
+    CHECK(scan.index && scan.inspected == 100 && !scan.incremental);
+    bool changed = false;
+    CHECK(db.syncFavorites(changed, false, &scan) && changed && db.items().size() == 100);
+    const auto id = db.items().front().id;
+    const auto file = db.favoriteFile(id);
+    const auto relative = file.lexically_relative(root);
+    NoteWatch watch;
+    watch.open(root);
+    CHECK(watch.active() && !watch.poll());
+    const auto event = [&] {
+        const auto until = GetTickCount64() + 3000;
+        while (!watch.signalled() && GetTickCount64() < until) Sleep(2);
+        return watch.poll();
+    };
+    auto never = [] { return false; };
+    writeFile(file, "updated");
+    auto modified = event();
+    CHECK(modified && modified->count(relative));
+    auto single = scanNotes(root, scan.index, *modified, never);
+    CHECK(single.incremental && single.inspected == 1 && single.bodies.size() == 1);
+    CHECK(db.syncFavorites(changed, false, &single) && changed && db.lastRowsRead() == 1);
+    CHECK(lookup(db, id).text == L"updated");
+    writeFile(file, "stale edit");
+    auto stale = scanNotes(root, single.index, {relative}, never);
+    writeFile(file, "newest edition");
+    CHECK(!db.syncFavorites(changed, false, &stale) && !changed && lookup(db, id).text == L"updated");
+    auto fresh = scanNotes(root, single.index, {relative}, never);
+    CHECK(db.syncFavorites(changed, false, &fresh) && lookup(db, id).text == L"newest edition");
+    while (watch.signalled()) watch.poll();
+    fs::rename(file, root / L"moved.md");
+    const auto renamed = event();
+    CHECK(renamed && renamed->empty());
+    auto full = scanNotes(root, fresh.index, *renamed, never);
+    CHECK(full.index && !full.incremental && full.inspected == 100);
+    CHECK(db.syncFavorites(changed, false, &full) && db.items().size() == 100);
+    CHECK(lookup(db, id).title == L"moved" && lookup(db, id).group.empty());
+    auto cancelled = scanNotes(root, {}, {}, [] { return true; });
+    CHECK(!cancelled.index && !db.syncFavorites(changed, false, &cancelled) && db.items().size() == 100);
+    CHECK(!db.pendingRemovals() && db.heldCount() == 0);
+    watch.close();
+    CHECK(!watch.active());
 }
 
 static void writerQueue(const fs::path& path) {
@@ -534,6 +587,7 @@ static void bulkRecovery(const fs::path& root) {
 }
 
 void storageTests(const fs::path& root) {
+    noteChanges(root / L"changes");
     writerQueue(root / L"writer");
     longBody(root / L"long");
     recovery(root / L"recovery");

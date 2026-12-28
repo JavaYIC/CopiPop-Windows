@@ -22,6 +22,8 @@
 #include "list_scroll.h"
 #include <unordered_map>
 #include "markdown.h"
+#include "note_snapshot.h"
+#include "note_watch.h"
 #include "sea_badges.h"
 #include "store.h"
 #include "search.h"
@@ -57,7 +59,7 @@ constexpr UINT revealMessage = WM_APP + 2;
 constexpr UINT updateReadyMessage = WM_APP + 3;
 constexpr UINT thumbnailsReadyMessage = WM_APP + 4;
 constexpr UINT imageReadyMessage = WM_APP + 5, searchReadyMessage = WM_APP + 6;
-constexpr UINT historyReadyMessage = WM_APP + 7;
+constexpr UINT historyReadyMessage = WM_APP + 7, notesReadyMessage = WM_APP + 8;
 constexpr UINT_PTR captureTimer = 1;
 constexpr UINT_PTR pasteTimer = 2;
 constexpr UINT_PTR updateCheckTimer = 3;
@@ -348,6 +350,7 @@ private:
     void endGroupDrag();
     void watchNotes();
     bool syncNotes(bool force);
+    bool applyNotes(bool force, bool retry, NoteSnapshot* snapshot);
     void rebuildList(uint64_t select = 0);
     void openSearch();
     void closeSearch();
@@ -384,7 +387,10 @@ private:
     Store store_;
     HistoryWriter writer_;
     bool refreshPending_ = false;
-    HANDLE notesWatch_ = INVALID_HANDLE_VALUE;
+    NoteWatch notesWatch_;
+    LatestJob<NoteSnapshot> noteReader_;
+    std::shared_ptr<const NoteIndex> noteIndex_;
+    bool monitoringNotes_ = false, scanPending_ = false, scanRetry_ = false, needsScan_ = false;
     ULONGLONG notesRetryAt_ = 0;
     ImageThumbnails thumbnails_;
     HWND window_ = nullptr;
@@ -635,32 +641,64 @@ void App::startMonitoring() {
     notifyTray(true);
     SetTimer(window_, updateCheckTimer, 1500, nullptr);
     watchNotes();
-    syncNotes(true);
+    syncNotes(false);
     if (store_.recoveryConflict()) status(L"恢复时检测到外部修改，已保留冲突文件。请检查收藏目录中的 .copipop-*.tmp。", true);
     SetTimer(window_, notesTimer, 1000, nullptr);
 }
 
 void App::watchNotes() {
-    if (notesWatch_ != INVALID_HANDLE_VALUE) FindCloseChangeNotification(notesWatch_);
-    notesWatch_ = FindFirstChangeNotificationW(store_.favoritesFolder().c_str(), TRUE,
-        FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE);
+    monitoringNotes_ = true;
+    noteReader_.cancel();
+    scanPending_ = false;
+    needsScan_ = true;
+    noteIndex_.reset();
+    notesWatch_.open(store_.favoritesFolder());
 }
 
 bool App::syncNotes(bool force) {
     if (busy_ || groupDrag_) return false;
     const bool retry = store_.pendingRemovals() || (notesRetryAt_ && GetTickCount64() >= notesRetryAt_);
-    if (notesWatch_ != INVALID_HANDLE_VALUE) {
-        const auto signal = WaitForSingleObject(notesWatch_, 0);
-        if (!force && !retry && signal == WAIT_TIMEOUT) return true;
-        if (signal != WAIT_TIMEOUT && !FindNextChangeNotification(notesWatch_)) {
-            FindCloseChangeNotification(notesWatch_);
-            notesWatch_ = INVALID_HANDLE_VALUE;
-        }
-    } else if (!force && !retry && notesRetryAt_) return false;
+    if (force || !monitoringNotes_) {
+        noteReader_.cancel();
+        scanPending_ = needsScan_ = false;
+        notesWatch_.poll();
+        return applyNotes(force, retry, nullptr);
+    }
+    if (scanPending_) {
+        auto ready = noteReader_.take();
+        if (!ready) return true;
+        scanPending_ = false;
+        if (!notesWatch_.signalled() && notesWatch_.active())
+            return applyNotes(false, scanRetry_, &*ready);
+        // A second save arrived during the read. Invalidate both deltas.
+        needsScan_ = true;
+    }
+    const auto changes = notesWatch_.poll();
+    if (!needsScan_ && !changes && !retry) return true;
+    const bool full = std::exchange(needsScan_, false) || retry || !changes;
+    if (notesWatch_.active() && !store_.recoveryPending()) {
+        const auto paths = full ? NoteWatch::Paths{} : *changes;
+        scanRetry_ = retry;
+        scanPending_ = noteReader_.start(window_, notesReadyMessage,
+            [root = store_.favoritesFolder(), previous = noteIndex_, paths](const LatestJob<NoteSnapshot>::Ticket& ticket) {
+                return scanNotes(root, previous, paths, [&] { return ticket.cancelled(); });
+            });
+        if (scanPending_) return true;
+    }
+    // First run, recovery and volumes without native file notifications.
+    return applyNotes(false, retry, nullptr);
+}
+
+bool App::applyNotes(bool force, bool retry, NoteSnapshot* snapshot) {
     bool changed = false;
-    const bool ok = store_.syncFavorites(changed, force);
-    if (notesWatch_ == INVALID_HANDLE_VALUE || !ok) watchNotes();
-    notesRetryAt_ = ok && notesWatch_ != INVALID_HANDLE_VALUE ? 0 : GetTickCount64() + 5000;
+    const bool ok = store_.syncFavorites(changed, force, snapshot);
+    noteIndex_ = ok && snapshot ? snapshot->index : nullptr;
+    if (monitoringNotes_ && (!notesWatch_.active() || !ok)) {
+        notesWatch_.open(store_.favoritesFolder());
+        // Cover the gap between scanning a new folder and arming its watch.
+        needsScan_ = ok && notesWatch_.active();
+    }
+    notesRetryAt_ = ok && (!monitoringNotes_ || notesWatch_.active()) ? 0 : GetTickCount64() + 5000;
     if (changed) {
         if (IsWindowVisible(window_)) refreshLibrary();
         else contentDirty_ = true;
@@ -3280,6 +3318,9 @@ LRESULT App::process(UINT message, WPARAM wParam, LPARAM lParam) {
     case updateReadyMessage:
         handleUpdateResult();
         return 0;
+    case notesReadyMessage:
+        if (scanPending_) syncNotes(false);
+        return 0;
     case historyReadyMessage:
         collectHistory();
         return 0;
@@ -3422,7 +3463,8 @@ LRESULT App::process(UINT message, WPARAM wParam, LPARAM lParam) {
         if (favoritesOnly_) rememberFavorites();
         if (lastFavorites_) store_.saveFavoriteView(*lastFavorites_);
         KillTimer(window_, notesTimer);
-        if (notesWatch_ != INVALID_HANDLE_VALUE) FindCloseChangeNotification(notesWatch_);
+        notesWatch_.close();
+        noteReader_.stop();
         imageLoader_.stop();
         longSearch_.stop();
         thumbnails_.stop();

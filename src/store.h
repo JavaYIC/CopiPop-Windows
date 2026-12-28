@@ -13,6 +13,7 @@ struct sqlite3;
 namespace clipnest {
 
 class NoteChanges;
+struct NoteSnapshot;
 enum class PayloadRead { Loaded, Unavailable, Busy };
 
 struct FavoriteView {
@@ -63,7 +64,7 @@ public:
     const std::filesystem::path& favoritesFolder() const noexcept { return favorites_; }
     std::filesystem::path favoriteFile(uint64_t id) const;
     bool changeFavoritesFolder(const std::filesystem::path& path);
-    bool syncFavorites(bool& changed, bool forceRead = false);
+    bool syncFavorites(bool& changed, bool forceRead = false, NoteSnapshot* observed = nullptr);
     bool recoveryPending() const noexcept { return recoveryPending_; }
     bool recoveryConflict() const noexcept { return recoveryConflict_; }
     std::vector<RecoveryItem> recoveryItems() const;
@@ -116,7 +117,7 @@ private:
     bool materializeNotes(NoteChanges& files, bool all);
     using NoteStamps = std::map<int64_t, std::wstring>;
     bool reconcileNotes(NoteChanges& files, std::vector<std::wstring>& groups, bool& changed, bool& complete,
-                        NoteStamps& nextRead);
+                        NoteStamps& nextRead, NoteSnapshot& snapshot);
     bool replaceRow(const Clip& clip, const std::vector<uint8_t>& encoded, bool preserveRich, bool trimHistory);
     bool adoptNote(const std::filesystem::path& path, const std::wstring& body,
                    const std::vector<uint8_t>& encoded);
