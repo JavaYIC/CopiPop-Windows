@@ -27,6 +27,12 @@ bool absent(const fs::path& path) {
 // limits. Only explicit deletion hides a row; unpinning keeps it in History.
 bool Store::setupRecovery() {
     return execute(db_,
+        // An explicitly recovered history row keeps its original ID and
+        // timestamp. Reserve it separately so the next capture cannot
+        // immediately evict the oldest entry that was just brought back.
+        "CREATE TABLE IF NOT EXISTS recovered_history("
+        "clip_id INTEGER PRIMARY KEY REFERENCES clips(id) ON DELETE CASCADE,"
+        "restored INTEGER NOT NULL DEFAULT (strftime('%s','now')));"
         "CREATE TABLE IF NOT EXISTS favorite_trash("
         "clip_id INTEGER PRIMARY KEY REFERENCES clips(id) ON DELETE CASCADE,removed INTEGER NOT NULL,"
         "filename TEXT NOT NULL COLLATE NOCASE,identity TEXT NOT NULL,featured INTEGER NOT NULL,"
@@ -236,6 +242,7 @@ bool Store::expireRecovery() {
         "DELETE FROM clips WHERE pinned=0 AND id IN (SELECT clip_id FROM favorite_trash "
         "WHERE hidden=1 AND removed < strftime('%s','now','-30 days')) AND id NOT IN (SELECT clip_id FROM shortcuts);"
         "DELETE FROM favorite_trash WHERE removed < strftime('%s','now','-30 days');"
+        "DELETE FROM recovered_history WHERE restored < strftime('%s','now','-30 days');"
         "DELETE FROM favorite_versions WHERE saved < strftime('%s','now','-30 days');")) return false;
     return tx.commit();
 }

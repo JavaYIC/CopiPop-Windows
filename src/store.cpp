@@ -153,7 +153,8 @@ bool storageUsage(sqlite3* db, int64_t& amount, int64_t& bytes) {
 bool prune(sqlite3* db, int64_t keep, int64_t backup = 0) {
     // Protect bound clips from both limits. Their slots would otherwise cascade away.
     const auto ordinary = std::string("pinned=0 AND group_name='' AND keyword=''") +
-        " AND id NOT IN (SELECT clip_id FROM shortcuts) AND id NOT IN (SELECT clip_id FROM favorite_trash)";
+        " AND id NOT IN (SELECT clip_id FROM shortcuts) AND id NOT IN (SELECT clip_id FROM favorite_trash)"
+        " AND id NOT IN (SELECT clip_id FROM recovered_history)";
     const auto eligible = ordinary + " AND id NOT IN (?1,?2)";
     const auto oldest = "SELECT id FROM clips WHERE " + eligible + " ORDER BY copied ASC,id ASC";
     // Reserve slots for edited timestamps and for a rich-text backup saved at the same time.

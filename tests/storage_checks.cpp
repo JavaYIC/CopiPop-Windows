@@ -545,6 +545,38 @@ static void recovery(const fs::path& root) {
     CHECK(db.syncFavorites(changed) && !changed);
 }
 
+static void restoredHistory(const fs::path& path) {
+    {
+        Store db(path);
+        CHECK(db.open());
+        auto item = note(L"title", L"older", false);
+        for (int i = 1; i <= 300; ++i) {
+            item.copied = i;
+            CHECK(db.add(item, makeTextPayload(item.text)));
+        }
+    }
+    const auto mark = [&](const char* sql) {
+        sqlite3* raw = nullptr;
+        CHECK(sqlite3_open_v2((path / L"clipnest.sqlite3").u8string().c_str(), &raw,
+                              SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK);
+        CHECK(sqlite3_exec(raw, sql, nullptr, nullptr, nullptr) == SQLITE_OK);
+        CHECK(sqlite3_close(raw) == SQLITE_OK);
+    };
+    mark("INSERT INTO recovered_history(clip_id) VALUES(1),(2);");
+    {
+        Store check(path);
+        CHECK(check.open());
+        for (int i = 0; i < 3; ++i) CHECK(check.add(note(L"new", L"more", false), makeTextPayload(L"more")));
+        CHECK(check.items().size() == 302 && check.find(1) && check.find(2) && !check.find(3));
+        CHECK(check.erase(2) && !check.find(2));
+    }
+    mark("UPDATE recovered_history SET restored=0;");
+    Store expired(path);
+    CHECK(expired.open() && expired.find(1) && expired.items().size() == 301);
+    CHECK(expired.add(note(L"new", L"latest", false), makeTextPayload(L"latest")));
+    CHECK(expired.items().size() == 300 && !expired.find(1));
+}
+
 static void recoveryLifecycle(const fs::path& path) {
     {
         Store db(path);
@@ -635,6 +667,7 @@ void storageTests(const fs::path& root) {
     writerQueue(root / L"writer");
     longBody(root / L"long");
     recovery(root / L"recovery");
+    restoredHistory(root / L"restored-history");
     recoveryLifecycle(root / L"expiration");
     bulkRecovery(root / L"mass");
     newestSource(root / L"sources");
