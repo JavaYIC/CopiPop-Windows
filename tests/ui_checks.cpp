@@ -1,6 +1,7 @@
 #include "test_support.h"
 #include "../src/clipboard.h"
 #include <commctrl.h>
+#include <richedit.h>
 #include <ole2.h>
 #include <shellapi.h>
 #include <shlobj.h>
@@ -15,8 +16,10 @@ static UINT choice = 0;
 static int confirmation = IDNO;
 static int dialogs = 0;
 static unsigned popupItems = 0;
-static bool ctrl = false;
-static SHORT keyState(int key) { return ctrl && key == VK_CONTROL ? static_cast<SHORT>(0x8000) : 0; }
+static bool ctrl = false, shift = false;
+static SHORT keyState(int key) {
+    return (ctrl && key == VK_CONTROL) || (shift && key == VK_SHIFT) ? static_cast<SHORT>(0x8000) : 0;
+}
 static int confirm(HWND, const wchar_t*, const wchar_t*, UINT) { ++dialogs; return confirmation; }
 static BOOL menu(HMENU handle, UINT, int, int, int, HWND, const RECT*) {
     popupItems = GetMenuItemCount(handle);
@@ -246,11 +249,11 @@ struct AppTests {
 
     void waitForContent() {
         const auto until = GetTickCount64() + 5000;
-        while ((app.imagePending_ || app.longSearch_.pending()) && GetTickCount64() < until) {
+        while ((app.imagePending_ || app.longSearch_.pending() || app.textPreview_.pending()) && GetTickCount64() < until) {
             qa::pump();
             Sleep(2);
         }
-        CHECK(!app.imagePending_ && !app.longSearch_.pending());
+        CHECK(!app.imagePending_ && !app.longSearch_.pending() && !app.textPreview_.pending());
     }
 
     void captureStreamChecks() {
@@ -329,6 +332,118 @@ struct AppTests {
         CHECK(ready() && app.current() == id && app.visible_.size() == 1 && app.find(id)->title == L"rename");
     }
 
+    void pagedNoteChecks() {
+        constexpr auto limit = TextPages::pageSize;
+        const auto file = app.store_.favoriteFile(app.current());
+        CHECK(!file.empty());
+        std::string source = "# Markdown\r\n\n{\\words}\rNeedle in link [x](https://example.org/nEEdle)\n";
+        source.resize(limit - 3, 'A');
+        source += "NEEDLE";
+        source.resize(2 * limit + 700, 'b');
+        source += "\n\nanother\rtailToken\n";
+        qa::writeFile(file, source);
+        CHECK(app.syncNotes(true));
+        command(favoritesId);
+        app.openSearch();
+        SetWindowTextW(app.search_, L"TailToken");
+        waitForContent();
+        CHECK(app.favoritesOnly_ && app.current() && app.visible_.size() == 1);
+        const auto id = app.current();
+        const auto& pages = app.textPreview_.pages();
+        CHECK(!app.textPreview_.failed() && pages.count() == 3 && pages.page() == 2 && pages.total() == 1);
+        const auto selectedMatch = [&] {
+            CHECK(app.rendered_ && IsWindowVisible(app.markdown_));
+            DWORD start{}, end{};
+            SendMessageW(app.markdown_, EM_GETSEL, reinterpret_cast<WPARAM>(&start), reinterpret_cast<LPARAM>(&end));
+            CHECK(end >= start && end - start < 63);
+            wchar_t text[64]{};
+            SendMessageW(app.markdown_, EM_GETSELTEXT, 0, reinterpret_cast<LPARAM>(text));
+            return std::wstring(text);
+        };
+        CHECK(selectedMatch() == L"tailToken");
+        command(textPreviousId); // With just one hit, arrows still turn pages.
+        CHECK(pages.page() == 1 && pages.ordinal() == 0 && app.rendered_);
+        CHECK(key(VK_F3) && pages.page() == 2 && selectedMatch() == L"tailToken");
+        app.copyClip(id, false);
+        CHECK(qa::copiedText() == std::wstring(source.begin(), source.end()));
+        SetWindowTextW(app.search_, L"rename needle");
+        waitForContent();
+        CHECK(app.current() == id && pages.total() == 3 && pages.ordinal() == 1 && pages.page() == 0);
+        CHECK(selectedMatch() == L"Needle" && IsWindowVisible(app.textNext_));
+        const auto field = qa::relativeBox(window, app.markdown_);
+        const auto arrows = qa::relativeBox(window, app.textNext_);
+        CHECK(arrows.bottom <= field.top && arrows.right <= field.right);
+        // Sample a memory DC, without capturing or displaying a desktop image.
+        const auto dc = CreateCompatibleDC(nullptr);
+        const auto bitmap = CreateBitmap(220, 60, 1, 32, nullptr);
+        CHECK(dc && bitmap);
+        const auto original = SelectObject(dc, bitmap);
+        const RECT labelArea{0,0,220,60};
+        FillRect(dc, &labelArea, static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH)));
+        app.drawSearchLabel(dc, app.font_, RGB(0,0,0), L"reName", labelArea);
+        int marked = 0;
+        for (int y = 0; y < 60; y += 2) for (int x = 0; x < 100; x += 2)
+            if (GetPixel(dc, x, y) == RGB(255,233,154)) ++marked;
+        SelectObject(dc, original);
+        DeleteObject(bitmap);
+        DeleteDC(dc);
+        CHECK(marked > 5);
+        CHARFORMAT2W color{sizeof(color)};
+        SendMessageW(app.markdown_, EM_GETCHARFORMAT, SCF_SELECTION, reinterpret_cast<LPARAM>(&color));
+        CHECK(color.crBackColor == RGB(255,233,154));
+        CHECK(key(VK_F3) && pages.ordinal() == 2 && selectedMatch() == L"nEEdle");
+        SendMessageW(app.textNext_, BM_CLICK, 0, 0);
+        CHECK(pages.ordinal() == 3 && pages.page() == 1 && selectedMatch() == L"NEEDLE");
+        CHECK(key(VK_F3) && pages.ordinal() == 1 && pages.page() == 0);
+        qa::shift = true;
+        CHECK(key(VK_F3) && pages.ordinal() == 3 && selectedMatch() == L"NEEDLE");
+        qa::shift = false;
+        command(textPreviousId);
+        CHECK(pages.ordinal() == 2 && selectedMatch() == L"nEEdle");
+        command(expandId);
+        CHECK(app.expanded_ && pages.ordinal() == 2 && selectedMatch() == L"nEEdle");
+        command(expandId);
+        qa::checkBounds(window);
+        SetWindowTextW(app.search_, L"");
+        waitForContent();
+        CHECK(!app.highlightMode_ && app.rendered_ && pages.page() == 0 && pages.count() == 3);
+        CHECK(app.navigationLabel_.find(L"复制全文") != std::wstring::npos);
+        auto joined = app.lastPreview_;
+        CHECK(key(VK_NEXT, true) && pages.page() == 1);
+        joined += app.lastPreview_;
+        command(textNextId);
+        CHECK(pages.page() == 2);
+        joined += app.lastPreview_;
+        CHECK(joined == std::wstring(source.begin(), source.end()));
+        CHECK(key(VK_PRIOR, true) && pages.page() == 1);
+        SetWindowTextW(app.search_, L"tailToken");
+        qa::writeFile(file, "new\n# changed\nminimal");
+        CHECK(app.syncNotes(true));
+        waitForContent();
+        CHECK(app.visible_.empty() && pages.total() == 0);
+        SetWindowTextW(app.search_, L"minimal");
+        waitForContent();
+        CHECK(app.current() == id && selectedMatch() == L"minimal");
+        command(closeSearchId);
+        CHECK(!app.highlightMode_ && app.rendered_ && app.navigationLabel_.empty());
+        CHECK(!IsWindowVisible(app.textNext_) && qa::nameOf(app.markdown_) == L"Markdown 预览");
+
+        TextPages index;
+        const auto never = [] { return false; };
+        const auto unicode = std::wstring(limit - 1, L'文') + L"📎1234\r\n";
+        index.build(unicode, {}, never);
+        CHECK(index.count() == 2 && index.slice(unicode).size() == limit - 1);
+        const auto crlf = std::wstring(limit - 1, L'y') + L"\r\nB";
+        index.build(crlf, {}, never);
+        CHECK(index.slice(crlf).size() == limit - 1 && index.step(crlf, {}, 1, true));
+        CHECK(index.slice(crlf) == L"\r\nB");
+        const auto dense = std::wstring(limit * 4 + 13, L'汉');
+        const std::vector<std::wstring> terms{L"汉", L"汉"};
+        index.build(dense, terms, never);
+        CHECK(index.total() == dense.size() && index.hits().size() == limit);
+        CHECK(index.step(dense, terms, -1, false) && index.ordinal() == dense.size() && index.hits().size() == 13);
+    }
+
     void longSearchChecks() {
         command(historyId);
         Clip clip;
@@ -339,7 +454,8 @@ struct AppTests {
         uint64_t id = 0;
         CHECK(app.store_.add(clip, makeTextPayload(body), &id));
         app.rebuildList(id);
-        CHECK(app.find(id)->abbreviated && app.lastPreview_ == clip.text);
+        waitForContent();
+        CHECK(app.find(id)->abbreviated && app.lastPreview_ == body && app.rendered_);
         SetWindowTextW(app.search_, L"xyz-not-found");
         SetWindowTextW(app.search_, L"NOTE AFTERPREFIX");
         waitForContent();
@@ -347,6 +463,9 @@ struct AppTests {
         SetWindowTextW(app.search_, L"TailToken");
         waitForContent();
         CHECK(app.visible_.size() == 1 && app.current() == id);
+        CHECK(app.textPreview_.pages().total() == 1 && app.highlightMode_);
+        CHECK(app.textPreview_.pages().active().start == body.find(L"TailToken"));
+        CHECK(SendMessageW(app.rendered_ ? app.markdown_ : app.body_, EM_GETFIRSTVISIBLELINE, 0, 0) > 0);
         SetWindowTextW(app.search_, L"missing");
         SetWindowTextW(app.search_, L"");
         waitForContent();
@@ -1402,6 +1521,7 @@ void uiTests(const fs::path& root, const fs::path& snapshots) {
         const auto window = app.create(instance);
         CHECK(window != nullptr);
         clipnest::AppTests{app, snapshots, window}.liveFolderChecks();
+        clipnest::AppTests{app, snapshots, window}.pagedNoteChecks();
         DestroyWindow(window);
         CHECK(UnregisterClassW(clipnest::windowClass, instance));
         pump();

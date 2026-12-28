@@ -30,6 +30,7 @@
 #include "store.h"
 #include "search.h"
 #include "thumbnails.h"
+#include "text_preview.h"
 #include "update_install.h"
 #include "update_network.h"
 #include "version.h"
@@ -62,7 +63,8 @@ constexpr UINT updateReadyMessage = WM_APP + 3;
 constexpr UINT thumbnailsReadyMessage = WM_APP + 4;
 constexpr UINT imageReadyMessage = WM_APP + 5, searchReadyMessage = WM_APP + 6;
 constexpr UINT historyReadyMessage = WM_APP + 7, notesReadyMessage = WM_APP + 8;
-constexpr UINT captureFailureMessage = WM_APP + 9;
+constexpr UINT captureFailureMessage = WM_APP + 9, textReadyMessage = WM_APP + 10;
+constexpr int textPreviousId = 295, textNextId = 296;
 constexpr UINT_PTR captureTimer = 1;
 constexpr UINT_PTR pasteTimer = 2;
 constexpr UINT_PTR updateCheckTimer = 3;
@@ -318,6 +320,7 @@ private:
     void scrollToPointer(int y);
     bool drawItem(const DRAWITEMSTRUCT& draw);
     void drawHistoryRow(HDC dc, const RECT& area, size_t index, bool highlighted);
+    void drawSearchLabel(HDC dc, HFONT font, COLORREF color, const std::wstring& text, RECT area) const;
     bool scrollHistory(WPARAM wParam);
     void paintHistory(HDC print = nullptr);
     void alignHistory(int pointerY = -1);
@@ -348,6 +351,10 @@ private:
     int hitRow(POINT pt) const;
     void focusList();
     void preview();
+    void layoutText();
+    void updateTextNavigation();
+    void navigateText(int delta, bool byPage);
+    void revealMatch();
     const Clip* find(uint64_t id) const;
     uint64_t current() const;
     std::vector<uint64_t> selectedIds() const;
@@ -401,9 +408,14 @@ private:
     LatestJob<PreviewBitmap> imageLoader_;
     bool imagePending_ = false;
     Clip selectedPreview_;
+    TextPreview textPreview_;
+    bool possibleTail_ = false, movedInText_ = false, highlightMode_ = false;
+    HWND textPrevious_ = nullptr, textNext_ = nullptr;
+    std::wstring navigationLabel_;
+    bool navigationButtons_ = false;
     uint64_t lastPreviewId_ = 0;
     int markdownWidth_ = 0, measuredWidth_ = 0, measuredHeight_ = 0, measuredDpi_ = 0;
-    bool rendered_ = false, multiple_ = false;
+    bool rendered_ = false, sourceMode_ = false, multiple_ = false;
     std::optional<bool> lastMultiMode_, lastPinned_;
     bool feedbackProblem_ = false;
     std::wstring feedbackText_;
@@ -584,9 +596,13 @@ void App::initialize() {
         LBS_HASSTRINGS | LBS_EXTENDEDSEL | LBS_NOINTEGRALHEIGHT, listId);
     SetWindowSubclass(list_, historyProc, listId, reinterpret_cast<DWORD_PTR>(this));
     ui::accessibleName(list_, L"剪贴记录");
-    body_ = child(0, L"EDIT", L"", WS_TABSTOP | ES_MULTILINE | ES_READONLY | WS_VSCROLL | ES_AUTOVSCROLL);
+    body_ = child(0, L"EDIT", L"", WS_TABSTOP | ES_MULTILINE | ES_READONLY | WS_VSCROLL | ES_AUTOVSCROLL | ES_NOHIDESEL);
     ui::accessibleName(body_, L"正文预览");
     SetWindowSubclass(body_, previewInput, editId, 0);
+    textPrevious_ = child(0, L"BUTTON", L"上一处匹配 (Shift+F3)", WS_TABSTOP | BS_OWNERDRAW, textPreviousId);
+    textNext_ = child(0, L"BUTTON", L"下一处匹配 (F3)", WS_TABSTOP | BS_OWNERDRAW, textNextId);
+    ShowWindow(textPrevious_, SW_HIDE);
+    ShowWindow(textNext_, SW_HIDE);
     feedback_ = child(0, L"STATIC", L"", SS_LEFT | SS_NOPREFIX | SS_NOTIFY);
     ShowWindow(feedback_, SW_HIDE);
     upgrade_ = child(0, L"BUTTON", L"升级并重启", WS_TABSTOP | BS_OWNERDRAW, upgradeId);
@@ -608,6 +624,7 @@ void App::initialize() {
         ui::tip(tips_, control, controlText(control).c_str());
     }
     ui::tip(tips_, copy_, L"复制 (Ctrl+C)");
+    for (auto button : {textPrevious_, textNext_}) ui::tip(tips_, button, controlText(button).c_str());
     openKeys_ = store_.openHotkeys();
     updateOpenKeyLabels(false);
     ui::tip(tips_, queueButton_, L"设为顺序粘贴队列 (Ctrl+Alt+B 逐条粘贴)");
@@ -834,7 +851,7 @@ void App::layout() {
     toolbarBottom_ = card_.top + u(compact ? 48 : 56);
     imageBox_ = RECT{left, toolbarBottom_ + u(expanded_ ? 15 : compact ? 67 : 87),
                      right, card_.bottom - u(compact ? 12 : 17)};
-    move(body_, left, imageBox_.top, right - left, imageBox_.bottom - imageBox_.top);
+    layoutText();
     move(upgrade_, w - u(248), u(3), u(110), u(26));
     move(minimize_, w - u(126), u(1), u(40), u(30));
     move(maximize_, w - u(86), u(1), u(40), u(30));
@@ -956,7 +973,7 @@ void App::draw(HDC dc) {
         fill(dc, RECT{actionDivider_,barY-u(9),actionDivider_+stroke,barY+u(9)}, bayEdge);
     }
     if (expanded_) {
-        if (feedbackText_.empty()) drawText(dc, strong_, ink, previewTitle_,
+        if (feedbackText_.empty()) drawSearchLabel(dc, strong_, ink, previewTitle_,
             RECT{left,barTop,actionsLeft_-u(8),toolbarBottom_});
     } else {
         if (actionsLeft_ - left >= u(72)) {
@@ -974,16 +991,21 @@ void App::draw(HDC dc) {
         }
         if (emptyHint_.empty()) {
             const int titleY = toolbarBottom_ + u(compact ? 21 : 32);
-            drawText(dc, right-left < u(355) ? section_ : heading_, ink, previewTitle_,
+            drawSearchLabel(dc, right-left < u(355) ? section_ : heading_, ink, previewTitle_,
                 RECT{left,titleY-u(18),right,titleY+u(18)});
             if (!previewDetails_.empty() && feedbackText_.empty()) {
                 const int y = toolbarBottom_ + u(compact ? 47 : 63);
                 if (previewKind_ == Kind::Files) drawFolder(dc, left+u(10), y, muted);
                 else drawText(dc, glyph_, muted, badgeFor(previewKind_).glyph,
                     RECT{left,y-u(11),left+u(19),y+u(11)}, centered);
-                drawText(dc, small_, muted, previewDetails_, RECT{left+u(25),y-u(11),right,y+u(11)});
+                drawSearchLabel(dc, small_, muted, previewDetails_, RECT{left+u(25),y-u(11),right,y+u(11)});
             }
         }
+    }
+    if (!navigationLabel_.empty()) {
+        const int labelRight = right - u(navigationButtons_ ? 61 : 0);
+        drawText(dc, small_, selectedInk, navigationLabel_,
+            RECT{left, imageBox_.top, labelRight, imageBox_.top + u(27)});
     }
     if (image_) {
         BITMAP bitmap{};
@@ -1133,6 +1155,8 @@ bool App::drawItem(const DRAWITEMSTRUCT& item) {
             auto color = id == closeId && hover ? panel : hover ? accent : muted;
             const wchar_t* symbol = L"\uE712";
             switch (id) {
+            case textPreviousId: symbol = L"\uE70E"; break;
+            case textNextId: symbol = L"\uE70D"; break;
             case filtersId:
                 symbol = L"\uE71C";
                 if (!activeFilters_.empty()) color = accent;
@@ -1175,6 +1199,36 @@ bool App::drawItem(const DRAWITEMSTRUCT& item) {
         ui::focusRing(dc, r, u(2), u(12), primary ? panel : accent);
     }
     return true;
+}
+
+void App::drawSearchLabel(HDC dc, HFONT font, COLORREF color, const std::wstring& text, RECT area) const {
+    const auto& terms = searchIndex_.terms();
+    if (!terms.empty() && !text.empty() && area.right > area.left) {
+        const auto source = fold(text);
+        const auto old = SelectObject(dc, font);
+        // Use cumulative extents so the marks stay aligned with proportional
+        // fonts. Keep the ellipsis outside the highlight.
+        SIZE size{}, dots{};
+        int fit = 0;
+        std::vector<int> widths(source.size() + 1);
+        if (GetTextExtentExPointW(dc, text.data(), static_cast<int>(text.size()), area.right - area.left,
+                                  &fit, widths.data() + 1, &size)) {
+            if (fit < static_cast<int>(text.size())) GetTextExtentPoint32W(dc, L"...", 3, &dots);
+            const auto top = (area.top + area.bottom - size.cy) / 2;
+            const auto edge = area.right - dots.cx;
+            for (const auto& term : terms) {
+                for (auto at = source.find(term); at != source.npos && at < static_cast<size_t>(fit);
+                     at = source.find(term, at + term.size())) {
+                    const auto end = (std::min)(at + term.size(), static_cast<size_t>(fit));
+                    const auto x = area.left + widths[at];
+                    const auto right = (std::min)(edge, area.left + widths[end]);
+                    if (x < right) fill(dc, RECT{x,top,right,top+size.cy}, RGB(255,233,154));
+                }
+            }
+        }
+        SelectObject(dc, old);
+    }
+    drawText(dc, font, color, text, area);
 }
 
 void App::drawHistoryRow(HDC dc, const RECT& area, size_t index, bool highlighted) {
@@ -1220,9 +1274,9 @@ void App::drawHistoryRow(HDC dc, const RECT& area, size_t index, bool highlighte
             fill(dc, RECT{card.left+u(9),area.bottom-u(1),card.right-u(9),area.bottom}, bayEdge);
     }
     const int left = tile.right + u(narrow ? 9 : 13);
-    drawText(dc, rowFont_, highlighted ? selectedInk : ink,
+    drawSearchLabel(dc, rowFont_, highlighted ? selectedInk : ink,
         row.title, RECT{left,middle-u(23),right,middle});
-    drawText(dc, small_, highlighted ? selectedMuted : muted, row.subtitle, RECT{left,middle+u(3),right,middle+u(24)});
+    drawSearchLabel(dc, small_, highlighted ? selectedMuted : muted, row.subtitle, RECT{left,middle+u(3),right,middle+u(24)});
 }
 
 // Keep native selection and keyboard navigation. Only the scrollbar is custom.
@@ -1923,6 +1977,83 @@ void App::rebuildList(uint64_t focus) {
     preview();
 }
 
+void App::layoutText() {
+    const int top = imageBox_.top + u(navigationLabel_.empty() ? 0 : 33);
+    const int width = (std::max)(1L, imageBox_.right - imageBox_.left);
+    const int height = (std::max)(1L, imageBox_.bottom - top);
+    MoveWindow(body_, imageBox_.left, top, width, height, TRUE);
+    if (navigationButtons_) {
+        MoveWindow(textPrevious_, imageBox_.right - u(57), imageBox_.top, u(27), u(27), TRUE);
+        MoveWindow(textNext_, imageBox_.right - u(28), imageBox_.top, u(27), u(27), TRUE);
+    }
+    for (auto button : {textPrevious_, textNext_}) ShowWindow(button, navigationButtons_ ? SW_SHOWNA : SW_HIDE);
+}
+
+void App::updateTextNavigation() {
+    const auto& pages = textPreview_.pages();
+    const bool hadLabel = !navigationLabel_.empty();
+    const bool buttons = pages.total() > 1 || pages.count() > 1;
+    const bool compact = imageBox_.right - imageBox_.left < u(383);
+    navigationLabel_.clear();
+    if (textPreview_.pending()) navigationLabel_ = L"正在读取全文，当前仅显示开头…";
+    else if (textPreview_.failed()) navigationLabel_ = L"全文暂不可用，当前仅显示开头。";
+    else {
+        if (pages.total()) {
+            navigationLabel_ = pages.ordinal() ? L"匹配 " + std::to_wstring(pages.ordinal()) + L"/" +
+                std::to_wstring(pages.total()) : L"本页无匹配";
+            if (pages.count() < 2 && !compact)
+                navigationLabel_ += previewKind_ == Kind::Markdown ? L"  ·  Markdown 源码" : L"  ·  正文";
+        }
+        if (pages.count() > 1) {
+            if (pages.total()) navigationLabel_ += L"  ·  ";
+            navigationLabel_ += std::to_wstring(pages.page() + 1) + L"/" + std::to_wstring(pages.count()) + L" 页";
+            if (!compact || !pages.total()) navigationLabel_ += L"  ·  复制全文";
+        } else if (pages.total() > 1) navigationLabel_ += L"  ·  F3";
+    }
+    if (buttons) {
+        const auto label = [&](HWND button, const wchar_t* text) {
+            if (controlText(button) == text) return;
+            SetWindowTextW(button, text);
+            ui::tip(tips_, button, text, true);
+        };
+        label(textPrevious_, pages.total() > 1 ? L"上一处匹配 (Shift+F3)" : L"上一页 (Ctrl+Page Up)");
+        label(textNext_, pages.total() > 1 ? L"下一处匹配 (F3)" : L"下一页 (Ctrl+Page Down)");
+    }
+    const bool hasLabel = !navigationLabel_.empty();
+    if (hadLabel != hasLabel || buttons != navigationButtons_) {
+        navigationButtons_ = buttons;
+        layoutText();
+    }
+}
+
+void App::navigateText(int delta, bool byPage) {
+    if (!textPreview_.step(delta, byPage)) return;
+    movedInText_ = true;
+    preview();
+}
+
+void App::revealMatch() {
+    const auto hit = textPreview_.pages().active();
+    const HWND field = rendered_ ? markdown_ : body_;
+    if (!hit.length) {
+        SendMessageW(field, EM_SETSEL, 0, 0);
+        SendMessageW(field, WM_VSCROLL, SB_TOP, 0);
+        return;
+    }
+    // RichEdit has one character per paragraph break, while the fallback
+    // multiline EDIT uses two. Offsets in the source retain original EOLs.
+    size_t offset = 0;
+    for (size_t i = 0; i < hit.start; ++i) {
+        const auto ch = lastPreview_[i];
+        if (ch == L'\r' || ch == L'\n') {
+            if (ch == L'\r' && lastPreview_[i + 1] == L'\n') ++i;
+            offset += rendered_ ? 1 : 2;
+        } else ++offset;
+    }
+    SendMessageW(field, EM_SETSEL, offset, offset + hit.length);
+    SendMessageW(field, EM_SCROLLCARET, 0, 0);
+}
+
 void App::preview() {
     const Clip* clip = find(current());
     const auto ids = selectedIds();
@@ -1974,10 +2105,22 @@ void App::preview() {
     if (clip && clip->abbreviated && !multiple_) {
         if (selectedPreview_.id != clip->id || selectedPreview_.revision != clip->revision) {
             selectedPreview_ = {};
-            if (store_.readPreview(clip->id, selectedPreview_)) selectedPreview_.revision = clip->revision;
+            possibleTail_ = false;
+            if (store_.readPreview(clip->id, selectedPreview_, &possibleTail_)) selectedPreview_.revision = clip->revision;
         }
         if (selectedPreview_.id) detail = &selectedPreview_;
-    } else if (selectedPreview_.id) selectedPreview_ = {};
+    } else {
+        if (selectedPreview_.id) selectedPreview_ = {};
+        possibleTail_ = false;
+    }
+    if (detail && !multiple_ && !detail->abbreviated && detail->kind != Kind::Image)
+        textPreview_.prepare(window_, textReadyMessage, store_, *detail, possibleTail_, searchIndex_.terms());
+    else textPreview_.clear();
+    const auto page = detail ? textPreview_.visible(*detail) : std::wstring_view{};
+    const auto& pages = textPreview_.pages();
+    const bool highlight = !pages.hits().empty();
+    const bool changedText = textPreview_.changed();
+    const bool moved = std::exchange(movedInText_, false);
     emptyHint_.clear();
     previewTitle_.clear();
     previewDetails_.clear();
@@ -2001,7 +2144,7 @@ void App::preview() {
             previewDetails_ += L"  ·  " + group;
         }
         else if (clip->group.empty() && !clip->source.empty() && clip->source != L"Markdown") previewDetails_ += L"  ·  " + sourceName(clip->source);
-        text = detail->text;
+        text = page;
         if (detail->abbreviated) text += L"\r\n（暂时无法读取完整预览）";
         if (imageId && !image_) text = imagePending_ ? L"正在载入图片…" : L"此图片暂时无法预览，仍可尝试粘贴。";
         if (!clip->tags.empty()) text += L"\r\n标签  " + clip->tags;
@@ -2032,9 +2175,15 @@ void App::preview() {
         if (controlText(emptyAction_) != action) SetWindowTextW(emptyAction_, action);
     }
     const auto nextId = have && !multiple_ ? clip->id : 0;
-    const bool sameContent = nextId == lastPreviewId_ && text == lastPreview_;
+    updateTextNavigation();
+    // A native EDIT can spend seconds repeatedly wrapping an unbroken 64K
+    // line. Use the existing RichEdit control for long plain text as well.
+    const bool markdown = clip && ids.size() == 1 && clip->kind == Kind::Markdown;
+    const bool sourceMode = highlight || pages.count() > 1 || (!markdown && text.size() > 4096);
+    const bool sameContent = nextId == lastPreviewId_ && text == lastPreview_ && highlight == highlightMode_ &&
+                             sourceMode == sourceMode_ && (!highlight || !changedText);
     bool rendered = false;
-    if (clip && ids.size() == 1 && clip->kind == Kind::Markdown) {
+    if (markdown || sourceMode) {
         if (!markdown_) {
             markdown_ = createMarkdownPreview(window_, panel);
             if (markdown_) {
@@ -2047,11 +2196,14 @@ void App::preview() {
             GetWindowRect(body_, &r);
             MapWindowPoints(nullptr, window_, reinterpret_cast<POINT*>(&r), 2);
             MoveWindow(markdown_, r.left, r.top, r.right - r.left, r.bottom - r.top, FALSE);
-            const bool reflow = markdownWidth_ != r.right - r.left && detail->text.find(L'|') != detail->text.npos;
+            const bool reflow = !sourceMode && markdownWidth_ != r.right - r.left && page.find(L'|') != page.npos;
             markdownWidth_ = r.right - r.left;
             rendered = sameContent && rendered_ && !reflow;
-            if (!rendered) rendered = renderMarkdown(markdown_, detail->text,
-                std::wstring_view(text).substr(detail->text.size()));
+            if (!rendered) {
+                ui::accessibleName(markdown_, highlight ? L"正文匹配预览" : sourceMode ? L"正文预览" : L"Markdown 预览");
+                if (!sourceMode) rendered = renderMarkdown(markdown_, page, std::wstring_view(text).substr(page.size()));
+                if (!rendered) rendered = renderMatches(markdown_, text, pages.hits());
+            }
         }
     }
     if (markdown_) ShowWindow(markdown_, rendered ? SW_SHOWNA : SW_HIDE);
@@ -2059,6 +2211,8 @@ void App::preview() {
     lastPreviewId_ = nextId;
     lastPreview_ = std::move(text);
     rendered_ = rendered;
+    highlightMode_ = highlight;
+    sourceMode_ = sourceMode;
     RECT bounds{};
     GetWindowRect(body_, &bounds);
     const auto width = bounds.right - bounds.left, height = bounds.bottom - bounds.top;
@@ -2084,6 +2238,7 @@ void App::preview() {
             ShowScrollBar(body_, SB_VERT, TRUE);
     }
     ShowWindow(body_, rendered || image_ || !have ? SW_HIDE : SW_SHOWNA);
+    if (moved || (highlight && (!sameContent || changedText))) revealMatch();
     InvalidateRect(window_, &previewBox_, FALSE);
 }
 
@@ -2847,6 +3002,8 @@ void App::doCommand(int command) {
         rebuildList();
         break;
     }
+    case textPreviousId: navigateText(-1, textPreview_.pages().total() <= 1); break;
+    case textNextId: navigateText(1, textPreview_.pages().total() <= 1); break;
     case pasteId: pasteSelection(false, false); break;
     case plainId: pasteSelection(true, false); break;
     case joinId: pasteSelection(true, true); break;
@@ -3017,6 +3174,8 @@ void App::doCommand(int command) {
             L"Enter  粘贴选中条目    Ctrl+Enter  纯文本粘贴\n"
             L"Ctrl+C  复制单条    Ctrl+A  全选当前列表\n"
             L"Ctrl+F  查找剪贴或输入短语缩写，按 Enter 粘贴\n"
+            L"F3 / Shift+F3  下一处 / 上一处正文匹配\n"
+            L"Ctrl+Page Up / Page Down  长文翻页，复制和粘贴仍用全文\n"
             L"Ctrl+N  新建短语    Ctrl+M  新建 Markdown\n"
             L"Ctrl+E  编辑选中条目    Ctrl+S  保存\n"
             L"Markdown 编辑时 Ctrl+P  切换预览\n"
@@ -3083,7 +3242,7 @@ void App::restoreFavoriteScroll() {
         SendMessageW(list_, LB_SETTOPINDEX, pos / row, 0);
         InvalidateRect(list_, nullptr, FALSE);
     }
-    if (!multiple_ && !image_) {
+    if (!multiple_ && !image_ && !textPreview_.pages().total()) {
         const auto body = rendered_ ? markdown_ : body_;
         const auto first = SendMessageW(body, EM_GETFIRSTVISIBLELINE, 0, 0);
         if (first != view.preview) SendMessageW(body, EM_LINESCROLL, 0, view.preview - first);
@@ -3184,6 +3343,14 @@ bool App::handleInput(const MSG& message) {
     const auto key = message.wParam;
     const auto focus = GetFocus();
     const bool control = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+    if (key == VK_F3 && textPreview_.pages().total()) {
+        navigateText(GetKeyState(VK_SHIFT) & 0x8000 ? -1 : 1, false);
+        return true;
+    }
+    if (control && (key == VK_PRIOR || key == VK_NEXT) && textPreview_.pages().count() > 1) {
+        navigateText(key == VK_PRIOR ? -1 : 1, true);
+        return true;
+    }
     if (key == VK_ESCAPE) {
         if (groupDrag_) { endGroupDrag(); return true; }
         if (expanded_) {
@@ -3342,9 +3509,12 @@ LRESULT App::process(UINT message, WPARAM wParam, LPARAM lParam) {
             imageLoader_.cancel();
             imagePending_ = false;
             selectedPreview_ = {};
+            textPreview_.clear();
+            possibleTail_ = false;
             searchIndex_.begin(L"", store_.revision());
             thumbnails_.request(window_, thumbnailsReadyMessage, u(thumbnailSize), {});
         } else if (search_) {
+            if (hasQuery_) searchIndex_.begin(fold(trim(controlText(search_))), store_.revision());
             layout();
             preview();
         }
@@ -3451,6 +3621,9 @@ LRESULT App::process(UINT message, WPARAM wParam, LPARAM lParam) {
             imageInfo_ = result->info;
             preview();
         }
+        return 0;
+    case textReadyMessage:
+        if (textPreview_.collect() && IsWindowVisible(window_)) preview();
         return 0;
     case searchReadyMessage:
         if (longSearch_.collect()) {
@@ -3588,6 +3761,7 @@ LRESULT App::process(UINT message, WPARAM wParam, LPARAM lParam) {
         noteReader_.stop();
         imageLoader_.stop();
         longSearch_.stop();
+        textPreview_.stop();
         thumbnails_.stop();
         KillTimer(window_, updateCheckTimer);
         KillTimer(window_, updateApplyTimer);

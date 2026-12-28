@@ -7,6 +7,10 @@
 
 namespace clipnest {
 
+struct TextHit {
+    size_t start = 0, length = 0;
+};
+
 inline std::wstring fold(std::wstring_view value) {
     std::wstring result(value);
     if (!result.empty()) CharLowerBuffW(result.data(), static_cast<DWORD>(result.size()));
@@ -49,6 +53,8 @@ public:
             start = end == foldedQuery.npos ? end : foldedQuery.find_first_not_of(L" \t", end);
         }
     }
+
+    const std::vector<std::wstring>& terms() const { return terms_; }
 
     bool matches(const Clip& clip) {
         if (terms_.empty()) return true;

@@ -1,4 +1,5 @@
 #include "markdown.h"
+#include "search.h"
 #include "shortcut_labels.h"
 #include "shortcut_paint.h"
 #include "third_party/md4c/md4c.h"
@@ -22,7 +23,7 @@ struct Renderer {
         R"({\colortbl;\red27\green40\blue62;\red32\green95\blue197;\red88\green106\blue129;\red227\green233\blue244;)"
         R"(\red249\green251\blue254;\red240\green245\blue251;\red255\green255\blue255;\red238\green243\blue251;)"
         R"(\red229\green244\blue242;\red36\green105\blue97;\red88\green106\blue129;)"
-        R"(\red231\green242\blue255;\red39\green93\blue150;\red233\green237\blue255;\red70\green89\blue158;})"
+        R"(\red231\green242\blue255;\red39\green93\blue150;\red233\green237\blue255;\red70\green89\blue158;\red255\green233\blue154;})"
         R"(\pard\sa100\f0\fs23\cf1 )";
     struct List { bool numbered; unsigned next; };
     std::vector<List> lists;
@@ -88,10 +89,10 @@ struct Renderer {
         });
     }
 
-    void literal(std::wstring_view text) {
+    void literal(std::wstring_view text, bool paragraphs = false) {
         for (const wchar_t ch : text) {
             if (ch == '\r') continue;
-            if (ch == '\n') rtf += "\\line ";
+            if (ch == '\n') rtf += paragraphs ? "\\par " : "\\line ";
             else if (ch == '\t') rtf += "\\tab ";
             else if (ch >= 32 && ch <= 126) {
                 if (ch == '\\' || ch == '{' || ch == '}') rtf += '\\';
@@ -280,7 +281,7 @@ HWND createMarkdownPreview(HWND parent, COLORREF background) {
     static const auto richEdit = LoadLibraryExW(L"msftedit.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!richEdit) return nullptr;
     HWND view = CreateWindowExW(0, MSFTEDIT_CLASS, L"", WS_CHILD | WS_TABSTOP | WS_VSCROLL |
-        ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL, 0, 0, 0, 0, parent, nullptr, GetModuleHandleW(nullptr), nullptr);
+        ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | ES_NOHIDESEL, 0, 0, 0, 0, parent, nullptr, GetModuleHandleW(nullptr), nullptr);
     if (view) {
         SetWindowSubclass(view, keys::paintKeycaps, 1, 0);
         SendMessageW(view, EM_SETBKGNDCOLOR, 0, background);
@@ -298,6 +299,23 @@ int availableWidth(HWND preview) {
     const auto dpi = GetDpiForWindow(preview);
     const auto width = area.right - area.left;
     return width > 0 && dpi ? MulDiv(width, 1440, static_cast<int>(dpi)) : 7200;
+}
+
+bool streamPreview(HWND preview, const Renderer& out) {
+    std::string_view data(out.rtf);
+    EDITSTREAM stream{reinterpret_cast<DWORD_PTR>(&data), 0, streamIn};
+    const bool visible = (GetWindowLongW(preview, GWL_STYLE) & WS_VISIBLE) != 0;
+    if (visible) SendMessageW(preview, WM_SETREDRAW, FALSE, 0);
+    // A stream alone can carry the previous table's tiny trailing paragraph
+    // into the next document, collapsing real text to one-pixel lines.
+    SetWindowTextW(preview, L"");
+    SetWindowSubclass(preview, keys::paintKeycaps, 1, out.hasKeycaps);
+    SendMessageW(preview, EM_STREAMIN, SF_RTF, reinterpret_cast<LPARAM>(&stream));
+    SendMessageW(preview, EM_SETSEL, 0, 0);
+    SendMessageW(preview, WM_VSCROLL, SB_TOP, 0);
+    if (visible) SendMessageW(preview, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(preview, nullptr, TRUE);
+    return stream.dwError == 0;
 }
 
 bool renderAtWidth(HWND preview, std::wstring_view source, std::wstring_view footer, int width, bool& hasTable) {
@@ -338,23 +356,39 @@ bool renderAtWidth(HWND preview, std::wstring_view source, std::wstring_view foo
     out.rtf += "}";
     if (!out.withinBudget()) return false;
     hasTable = out.tableEnd != 0;
-    std::string_view data(out.rtf);
-    EDITSTREAM stream{reinterpret_cast<DWORD_PTR>(&data), 0, streamIn};
-    const bool visible = (GetWindowLongW(preview, GWL_STYLE) & WS_VISIBLE) != 0;
-    if (visible) SendMessageW(preview, WM_SETREDRAW, FALSE, 0);
-    // A stream alone can carry the previous table's tiny trailing paragraph
-    // into the next document, collapsing real text to one-pixel lines.
-    SetWindowTextW(preview, L"");
-    SetWindowSubclass(preview, keys::paintKeycaps, 1, out.hasKeycaps);
-    SendMessageW(preview, EM_STREAMIN, SF_RTF, reinterpret_cast<LPARAM>(&stream));
-    SendMessageW(preview, EM_SETSEL, 0, 0);
-    SendMessageW(preview, WM_VSCROLL, SB_TOP, 0);
-    if (visible) SendMessageW(preview, WM_SETREDRAW, TRUE, 0);
-    InvalidateRect(preview, nullptr, TRUE);
-    return stream.dwError == 0;
+    return streamPreview(preview, out);
 }
 
 }  // namespace
+
+bool renderMatches(HWND preview, std::wstring_view source, const std::vector<TextHit>& hits) {
+    if (!preview) return false;
+    Renderer out(availableWidth(preview));
+    out.rtf += "\\sa0 ";
+    // Preserve source punctuation, link URLs, and hard line breaks. The
+    // original clipboard data is never parsed as a rich edit stream.
+    std::wstring page(source);
+    for (size_t i = 0; i < page.size(); ++i)
+        if (page[i] == L'\r' && (i + 1 == page.size() || page[i + 1] != L'\n')) page[i] = L'\n';
+    const std::wstring_view text(page);
+    size_t at = 0;
+    for (size_t i = 0; i < hits.size();) {
+        const auto start = hits[i].start;
+        if (start < at || start > text.size()) return false;
+        out.literal(text.substr(at, start - at), true);
+        at = start;
+        do {
+            if (hits[i].length > text.size() - at) return false;
+            at += hits[i++].length;
+        } while (i < hits.size() && hits[i].start == at);
+        out.rtf += "{\\highlight16 ";
+        out.literal(text.substr(start, at - start), true);
+        out.rtf += "}";
+    }
+    out.literal(text.substr(at), true);
+    out.rtf += "}";
+    return out.withinBudget() && streamPreview(preview, out);
+}
 
 bool renderMarkdown(HWND preview, std::wstring_view source, std::wstring_view footer) {
     if (!preview) return false;
