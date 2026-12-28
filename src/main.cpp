@@ -15,6 +15,7 @@
 #include "controls.h"
 #include "content_jobs.h"
 #include "clipboard.h"
+#include "database_privacy.h"
 #include "dialog.h"
 #include "favorites.h"
 #include "group_tree.h"
@@ -64,6 +65,7 @@ constexpr UINT thumbnailsReadyMessage = WM_APP + 4;
 constexpr UINT imageReadyMessage = WM_APP + 5, searchReadyMessage = WM_APP + 6;
 constexpr UINT historyReadyMessage = WM_APP + 7, notesReadyMessage = WM_APP + 8;
 constexpr UINT captureFailureMessage = WM_APP + 9, textReadyMessage = WM_APP + 10;
+constexpr int privacyId = 297, pauseId = 298, clearTemporaryId = 299;
 constexpr int textPreviousId = 295, textNextId = 296;
 constexpr UINT_PTR captureTimer = 1;
 constexpr UINT_PTR pasteTimer = 2;
@@ -298,6 +300,7 @@ public:
     explicit App(std::filesystem::path folder) : store_(folder), thumbnails_(std::move(folder)) {}
     bool open() { return store_.open(); }
     void startMonitoring();
+    auto encryptionRequest() const { return pendingEncryption_; }
     HWND create(HINSTANCE instance);
     bool handleInput(const MSG& message);
     void show(Page page = Page::Resume);
@@ -361,6 +364,9 @@ private:
     void navigate(int delta);
     void capture(bool notification = true);
     void privacyTick();
+    bool applyPolicy(const PrivacyPolicy& next);
+    void privacySettings(HWND owner);
+    void clearPrivatePreview();
     void refreshPrivacy();
     uint64_t newestClip() const;
     const Clip* display(uint64_t id) const;
@@ -391,6 +397,7 @@ private:
     Store store_;
     PrivacySession privacy_;
     PrivacyPolicy policy_;
+    std::optional<DatabaseEncryption> pendingEncryption_;
     std::vector<Clip> temporary_;
     std::unordered_map<uint64_t, Clip> masked_;
     uint64_t maskRevision_ = 0;
@@ -920,6 +927,9 @@ void App::draw(HDC dc) {
     const int stroke = (std::max)(1, u(1));
     fill(dc, previewBox_, bayWorkspace);
     rounded(dc, card_, u(26), panel, bayEdge);
+    if (!policy_.active() && !expanded_)
+        drawText(dc, small_, brand::danger, policy_.recording ? L"记录已暂停" : L"记录已关闭",
+                 RECT{left,0,right-u(135),u(32)});
     if (!expanded_) {
         fill(dc, rail_, bayRail);
         for (const int x : {rail_.right, sidebar_.right}) fill(dc, RECT{x-stroke,0,x,h}, bayEdge);
@@ -1526,7 +1536,9 @@ void App::updateOpenKeyLabels(bool update) {
     const auto history = hotkeyName(openKeys_[0]), favorites = hotkeyName(openKeys_[1]);
     ui::tip(tips_, history_, (L"打开历史 (" + history + L")").c_str(), update);
     ui::tip(tips_, favorites_, (L"打开收藏，再按快捷键收起 (" + favorites + L")").c_str(), update);
-    wcscpy_s(tray_.szTip, (L"CopiPop · 历史 " + history + L" · 收藏 " + favorites).c_str());
+    const auto recording = policy_.active() ? L"" : policy_.recording ? L" · 已暂停" : L" · 已关闭记录";
+    wcsncpy_s(tray_.szTip, (L"CopiPop" + std::wstring(recording) + L" · 历史 " + history +
+                            L" · 收藏 " + favorites).c_str(), _TRUNCATE);
     if (update && tray_.hWnd) Shell_NotifyIconW(NIM_MODIFY, &tray_);
 }
 
@@ -2426,9 +2438,60 @@ void App::refreshPrivacy() {
     } else refreshLibrary();
 }
 
+void App::clearPrivatePreview() {
+    SetWindowTextW(body_,L"");
+    if (markdown_) SetWindowTextW(markdown_,L"");
+    textPreview_.clear();
+    previewTitle_.clear();
+    lastPreview_.clear();
+    lastPreviewId_ = 0;
+    rendered_ = false;
+}
+
+bool App::applyPolicy(const PrivacyPolicy& next) {
+    if (!store_.savePrivacy(next)) return false;
+    policy_ = next;
+    privacy_.configure(next);
+    if (privacy_.expire()) cancelPaste();
+    clearPrivatePreview();
+    masked_.clear();
+    maskRevision_ = 0;
+    nextRetentionCheck_ = 0;
+    updateOpenKeyLabels(true);
+    InvalidateRect(window_,nullptr,FALSE);
+    return true;
+}
+
+void App::privacySettings(HWND owner) {
+    const bool nested = std::exchange(busy_,true);
+    const auto db = DatabaseEncryption::inspect(store_.folder()/L"clipnest.sqlite3");
+    const bool checked = pendingEncryption_ ? pendingEncryption_->encrypted : db && db->encrypted;
+    const bool saved = editPrivacy(owner,policy_,db.has_value(),checked,
+        [&](const PrivacyPolicy& next, bool encrypt) {
+            if (!applyPolicy(next)) return false;
+            pendingEncryption_.reset();
+            if (db && encrypt != db->encrypted) {
+                pendingEncryption_ = db;
+                pendingEncryption_->encrypted = encrypt;
+            }
+            return true;
+        });
+    busy_ = nested;
+    if (saved) {
+        refreshPrivacy();
+        status(pendingEncryption_ ? L"设置已保存，正常退出后更改数据库加密。" : L"隐私设置已保存。");
+    }
+}
+
 void App::privacyTick() {
     const auto now = std::time(nullptr);
+    if (policy_.pausedUntil && policy_.pausedUntil <= now) {
+        policy_.pausedUntil = 0;
+        updateOpenKeyLabels(true);
+        InvalidateRect(window_,nullptr,FALSE);
+    }
     if (privacy_.expire()) {
+        if (PrivacySession::temporary(lastPreviewId_)) clearPrivatePreview();
         if (pending_ && std::any_of(pending_->payload.begin(),pending_->payload.end(),
             [](const Part& p) { return p.format == Format::NoHistory; })) cancelPaste();
         refreshPrivacy();
@@ -2832,9 +2895,15 @@ void App::actions(HWND anchor, bool forSelection, bool tray, bool onlyFilters) {
     // The clipboard listener can refresh the library while TrackPopupMenu is running.
     std::vector<std::wstring> menuFolders, menuSources;
     UINT sourceMenuId = folderMenuId;
+    const auto privacyItems = [&] {
+        add(menu,pauseId,policy_.active() ? L"Ⅱ  暂停记录 15 分钟" : L"▶  恢复记录");
+        add(menu,privacyId,L"⚙  隐私与安全…");
+        if (!privacy_.labels().empty()) add(menu,clearTemporaryId,L"×  清除临时敏感内容");
+    };
     if (tray) {
         add(menu, showHistoryId, (L"打开历史\t" + hotkeyName(openKeys_[0])).c_str());
         add(menu, showFavoritesId, (L"打开收藏\t" + hotkeyName(openKeys_[1])).c_str());
+        privacyItems();
         add(menu, settingsId, L"设置…");
         add(menu, helpId, L"快捷键");
     } else if (forSelection) {
@@ -2891,6 +2960,7 @@ void App::actions(HWND anchor, bool forSelection, bool tray, bool onlyFilters) {
             add(menu, searchMenuId, L"查找\tCtrl+F");
             add(menu, newId, L"新建短语\tCtrl+N");
             add(menu, newMarkdownId, L"新建 Markdown\tCtrl+M");
+            privacyItems();
             add(menu, settingsId, L"设置…");
             AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         }
@@ -3288,13 +3358,31 @@ void App::doCommand(int command) {
         }
         break;
     }
+    case privacyId: privacySettings(window_); break;
+    case pauseId: {
+        auto next = policy_;
+        next.pausedUntil = policy_.active() ? std::time(nullptr)+900 : 0;
+        next.recording = true;
+        if (!applyPolicy(next)) { status(L"无法保存记录设置。",true); break; }
+        refreshPrivacy();
+        status(policy_.active() ? L"已恢复记录。" : L"已暂停记录 15 分钟。");
+        break;
+    }
+    case clearTemporaryId:
+        cancelPaste();
+        privacy_.clear();
+        if (PrivacySession::temporary(lastPreviewId_)) clearPrivatePreview();
+        refreshPrivacy();
+        status(L"已清除临时敏感内容。");
+        break;
     case optionsId:
     case settingsId: {
         busy_ = true;
         const bool saved = editOpenKeys(window_, openKeys_, [this](const OpenHotkeys& keys) {
             return applyOpenKeys(keys);
-        });
+        }, [this](HWND owner) { privacySettings(owner); });
         busy_ = false;
+        if (contentDirty_) refreshPrivacy();
         if (saved) status(L"全局快捷键已更新。");
         break;
     }
@@ -3962,7 +4050,8 @@ int WINAPI wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE, _In_ PWSTR, _In
     InitCommonControlsEx(&controls);
     const auto data = dataPath();
     if (data.empty()) return 1;
-    App app(data);
+    auto instanceApp = std::make_unique<App>(data);
+    auto& app = *instanceApp;
     if (!app.open()) {
         const auto message = L"无法打开程序旁的 " + data.filename().wstring() +
             L" 文件夹。请将程序解压到可写目录后再试。";
@@ -3984,6 +4073,12 @@ int WINAPI wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE, _In_ PWSTR, _In
         if (IsDialogMessageW(window, &message)) continue;
         TranslateMessage(&message);
         DispatchMessageW(&message);
+    }
+    const auto request = app.encryptionRequest();
+    instanceApp.reset(); // Close the database and all readers before asking Windows to change EFS.
+    if (request && result != -1 && !request->apply(data/L"clipnest.sqlite3")) {
+        MessageBoxW(nullptr, L"无法确认主数据库加密更改成功。请检查文件属性、权限和 EFS 证书。",
+                    L"CopiPop",MB_OK|MB_ICONWARNING);
     }
     if (SUCCEEDED(ole)) OleUninitialize();
     return result == -1 ? 1 : static_cast<int>(message.wParam);

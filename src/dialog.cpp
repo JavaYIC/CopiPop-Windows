@@ -516,6 +516,7 @@ constexpr int keyFields[] = {315, 319};
 struct KeySettings {
     const OpenHotkeys& initial;
     const ApplyOpenKeys& apply;
+    const std::function<void(HWND)>& privacy;
     bool error = false;
 };
 
@@ -554,7 +555,7 @@ INT_PTR CALLBACK keySettingsProc(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
                 if (!label.empty()) add(mainKey, label, key);
             }
         }
-        for (int id : {IDOK, IDCANCEL, 321}) SetWindowSubclass(GetDlgItem(window, id), ui::trackButton, id, 0);
+        for (int id : {IDOK, IDCANCEL, 321, 322}) SetWindowSubclass(GetDlgItem(window, id), ui::trackButton, id, 0);
         showKeySettings(window, form.initial);
         SetDlgItemTextW(window, 320, keySettingsHint);
         return TRUE;
@@ -576,6 +577,7 @@ INT_PTR CALLBACK keySettingsProc(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg != WM_COMMAND) return FALSE;
     const int id = LOWORD(wp);
     if (id == IDCANCEL) { EndDialog(window, IDCANCEL); return TRUE; }
+    if (id == 322) { state->privacy(window); return TRUE; }
     if (id == 321) showKeySettings(window, defaultOpenKeys);
     else if (id != IDOK && HIWORD(wp) != CBN_SELCHANGE) return FALSE;
     const auto read = [window](int field) {
@@ -599,10 +601,121 @@ INT_PTR CALLBACK keySettingsProc(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
 }
 } // namespace
 
-bool editOpenKeys(HWND owner, const OpenHotkeys& keys, const ApplyOpenKeys& apply) {
-    KeySettings form{keys, apply};
+bool editOpenKeys(HWND owner, const OpenHotkeys& keys, const ApplyOpenKeys& apply,
+                  const std::function<void(HWND)>& privacy) {
+    KeySettings form{keys, apply, privacy};
     return DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(310), owner,
                            keySettingsProc, reinterpret_cast<LPARAM>(&form)) == IDOK;
+}
+
+namespace {
+struct PrivacyForm {
+    PrivacyPolicy policy;
+    bool canEncrypt, encrypted;
+    const ApplyPrivacy& apply;
+    bool error = false;
+};
+
+INT_PTR CALLBACK privacyProc(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* form = reinterpret_cast<PrivacyForm*>(GetWindowLongPtrW(window,DWLP_USER));
+    const auto checked = [window](int id) { return IsDlgButtonChecked(window,id) == BST_CHECKED; };
+    const auto enable = [&] {
+        EnableWindow(GetDlgItem(window,353),checked(352));
+        EnableWindow(GetDlgItem(window,359),checked(358));
+    };
+    if (msg == WM_INITDIALOG) {
+        SetWindowLongPtrW(window,DWLP_USER,lp);
+        form = reinterpret_cast<PrivacyForm*>(lp);
+        const auto& p = form->policy;
+        const auto check = [&](int id, bool on) { CheckDlgButton(window,id,on ? BST_CHECKED : BST_UNCHECKED); };
+        check(352,p.recording);
+        check(358,p.detect);
+        check(360,p.hide);
+        check(365,form->encrypted);
+        EnableWindow(GetDlgItem(window,365),form->canEncrypt);
+        SetDlgItemTextW(window,366, form->canEncrypt ?
+            L"更换设备前请备份 EFS 证书。Markdown 收藏保持原样。" : L"当前文件或系统不支持 EFS 加密。");
+        const auto add = [&](int id, const std::wstring& caption, int value, bool current) {
+            const auto index = SendDlgItemMessageW(window,id,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(caption.c_str()));
+            SendDlgItemMessageW(window,id,CB_SETITEMDATA,index,value);
+            if (current) SendDlgItemMessageW(window,id,CB_SETCURSEL,index,0);
+        };
+        const bool paused = p.recording && p.pausedUntil > std::time(nullptr);
+        if (paused) add(353,L"保持当前暂停",0,true);
+        add(353,paused ? L"立即恢复" : L"正常记录",1,!paused);
+        for (int n : {15,30,60}) add(353,L"暂停 " + std::to_wstring(n) + L" 分钟",n,false);
+        for (int n : {0,1,5,15,30}) add(359,n ? L"内存暂存 " + std::to_wstring(n) + L" 分钟" : L"直接忽略",n,n==p.minutes);
+        for (int n : {0,1,7,30,90}) add(364,n ? std::to_wstring(n) + L" 天" : L"不按天清理",n,n==p.days);
+        const auto field = GetDlgItem(window,355);
+        ui::accessibleName(field,L"排除的应用进程名");
+        ui::accessibleName(GetDlgItem(window,353),L"暂停记录时长");
+        ui::accessibleName(GetDlgItem(window,359),L"敏感内容处理方式");
+        ui::accessibleName(GetDlgItem(window,364),L"新增普通历史保留时间");
+        SendMessageW(field,EM_SETLIMITTEXT,8192,0);
+        setMultilineText(field,p.excluded);
+        for (int id : {IDOK,IDCANCEL}) SetWindowSubclass(GetDlgItem(window,id),ui::trackButton,id,0);
+        enable();
+        return TRUE;
+    }
+    if (!form) return FALSE;
+    if (msg == WM_DRAWITEM) {
+        drawButton(*reinterpret_cast<DRAWITEMSTRUCT*>(lp),reinterpret_cast<HFONT>(SendMessageW(window,WM_GETFONT,0,0)),
+                   static_cast<int>(GetDpiForWindow(window)));
+        return TRUE;
+    }
+    if (msg == WM_CTLCOLORDLG || msg == WM_CTLCOLORSTATIC) {
+        const int id = GetDlgCtrlID(reinterpret_cast<HWND>(lp));
+        const auto dc = reinterpret_cast<HDC>(wp);
+        SetTextColor(dc,id==351 || id==357 || id==362 ? brand::accent :
+            id==366 && form->error ? brand::danger : id==356 || id==361 || id==366 ? brand::muted : brand::ink);
+        SetBkColor(dc,brand::panel);
+        return reinterpret_cast<INT_PTR>(GetStockObject(WHITE_BRUSH));
+    }
+    if (msg != WM_COMMAND) return FALSE;
+    const int id = LOWORD(wp);
+    if (id==IDCANCEL) { EndDialog(window,IDCANCEL); return TRUE; }
+    if (id==352 || id==358) { enable(); return TRUE; }
+    if (id!=IDOK) return FALSE;
+    const auto choice = [&](int field) {
+        const auto i = SendDlgItemMessageW(window,field,CB_GETCURSEL,0,0);
+        return static_cast<int>(SendDlgItemMessageW(window,field,CB_GETITEMDATA,i,0));
+    };
+    auto p = form->policy;
+    p.recording = checked(352);
+    const auto pause = choice(353);
+    if (!p.recording || pause == 1) p.pausedUntil = 0;
+    else if (pause > 1) p.pausedUntil = std::time(nullptr) + 60*pause;
+    p.detect = checked(358);
+    p.minutes = choice(359);
+    p.hide = checked(360);
+    p.days = choice(364);
+    const auto fail = [&](const wchar_t* message) {
+        form->error = true;
+        SetDlgItemTextW(window,366,message);
+        return TRUE;
+    };
+    std::wstring names(8193,L'\0');
+    names.resize(GetDlgItemTextW(window,355,names.data(),static_cast<int>(names.size())));
+    if (!parseExclusions(names,p.excluded)) {
+        SetFocus(GetDlgItem(window,355));
+        return fail(L"请只填进程名，例如 notepad.exe，不填路径或通配符。");
+    }
+    const bool encrypt = form->canEncrypt && checked(365);
+    if (encrypt != form->encrypted && MessageBoxW(window, encrypt ?
+        L"正常退出后，Windows 会用当前用户的 EFS 证书加密主数据库。请先备份证书和私钥。重装系统或换机后，没有证书可能无法读取历史。\n\n不覆盖 Markdown 文件、临时日志或旧备份。确认继续？" :
+        L"正常退出后将关闭主数据库文件的 EFS 加密。确认继续？",
+        L"确认更改数据库加密",MB_YESNO|MB_DEFBUTTON2|MB_ICONWARNING)!=IDYES) return TRUE;
+    if (!form->apply(p,encrypt)) return fail(L"保存失败，请检查数据目录是否可写。");
+    EndDialog(window,IDOK);
+    return TRUE;
+}
+} // namespace
+
+bool editPrivacy(HWND owner, const PrivacyPolicy& initial, bool encryptionAvailable, bool encrypted,
+                 const ApplyPrivacy& apply) {
+    PrivacyForm form{initial,encryptionAvailable,encrypted,apply};
+    return DialogBoxParamW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(350),owner,privacyProc,
+                           reinterpret_cast<LPARAM>(&form))==IDOK;
 }
 
 struct GroupEdit { std::wstring& name; const std::wstring& parent; };

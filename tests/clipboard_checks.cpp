@@ -113,6 +113,13 @@ void clipboardTests() {
     blocked.excluded = L"Test.exe";
     ownedBy = nullptr;
     CHECK(readClipboard(owner,clip,payload,true,nullptr,&blocked)==CaptureResult::Excluded);
+    ownedBy = CreateWindowExW(0,L"STATIC",L"",0,0,0,1,1,HWND_MESSAGE,nullptr,nullptr,nullptr);
+    CHECK(ownedBy);
+    blocked.excluded = L"QUALITY-TESTS.EXE";
+    CHECK(readClipboard(owner,clip,payload,true,nullptr,&blocked)==CaptureResult::Excluded);
+    CHECK(contentRequests==0);
+    DestroyWindow(ownedBy);
+    ownedBy = nullptr;
     blocked.excluded.clear();
     blocked.pausedUntil = std::time(nullptr)+60;
     CHECK(readClipboard(owner,clip,payload,false,nullptr,&blocked)==CaptureResult::Excluded);

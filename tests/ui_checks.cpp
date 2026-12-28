@@ -326,6 +326,38 @@ struct AppTests {
         app.capture();
         app.collectHistory(true);
         CHECK(app.privacy_.labels().empty() && app.store_.items().size()==81);
+        qa::exerciseDialog(window, [&] { command(privacyId); }, [&](HWND form) {
+            qa::checkBounds(form);
+            CHECK(IsDlgButtonChecked(form,352) && IsDlgButtonChecked(form,358) && IsDlgButtonChecked(form,360));
+            SetDlgItemTextW(form,355,L"wrong/path.exe");
+            SendDlgItemMessageW(form,IDOK,BM_CLICK,0,0);
+            CHECK(IsWindow(form) && controlText(GetDlgItem(form,366)).find(L"进程名")!=std::wstring::npos);
+            SetDlgItemTextW(form,355,L"Example.exe\r\nTest.exe");
+            SendDlgItemMessageW(form,353,CB_SETCURSEL,1,0);
+            SendDlgItemMessageW(form,359,CB_SETCURSEL,2,0);
+            SendDlgItemMessageW(form,364,CB_SETCURSEL,3,0);
+            SendDlgItemMessageW(form,IDOK,BM_CLICK,0,0);
+        });
+        const auto saved = app.store_.privacy();
+        CHECK(!saved.active() && saved.minutes==5 && saved.days==30 && saved.blocks(L"EXAMPLE.exe"));
+        CHECK(saved.blocks(L"test.exe") && saved.active(std::time(nullptr)+901));
+        CHECK(!app.encryptionRequest());
+        qa::choice = pauseId;
+        SendMessageW(window,trayMessage,1,WM_RBUTTONUP);
+        qa::choice = 0;
+        CHECK(app.store_.privacy().active() && app.privacy_.policy().active());
+        command(pauseId);
+        CHECK(!app.store_.privacy().active());
+        auto resumed = PrivacyPolicy{};
+        resumed.pausedUntil = std::time(nullptr)-1;
+        CHECK(app.applyPolicy(resumed));
+        app.privacyTick();
+        CHECK(!app.policy_.pausedUntil && app.policy_.active());
+        qa::seedClipboard(L"654320");
+        app.capture();
+        CHECK(app.privacy_.labels().size()==1);
+        command(clearTemporaryId);
+        CHECK(app.privacy_.labels().empty() && app.store_.items().size()==81 && app.visible_.size()==81);
     }
 
     void liveFolderChecks() {
@@ -1078,6 +1110,13 @@ struct AppTests {
         qa::choice = settingsId;
         qa::exerciseDialog(window, [&] { command(moreId); }, [&](HWND form) {
             qa::checkBounds(form);
+            qa::exerciseDialog(form, [&]{ click(form,322); }, [&](HWND privacy) {
+                CHECK(IsDlgButtonChecked(privacy,352));
+                click(privacy,352);
+                CHECK(!IsWindowEnabled(GetDlgItem(privacy,353)));
+                click(privacy,IDCANCEL);
+            });
+            CHECK(app.policy_.recording);
             CHECK(controlText(GetDlgItem(form, 313)) == L"Ctrl+Alt");
             CHECK(controlText(GetDlgItem(form, 315)) == L"V" && controlText(GetDlgItem(form, 319)) == L"F");
             set(form, 315, 'F');
