@@ -142,7 +142,7 @@ bool insert(sqlite3* db, const Clip& clip, const std::vector<uint8_t>& payload) 
 }
 
 bool storageUsage(sqlite3* db, int64_t& amount, int64_t& bytes) {
-    Statement totals(db, "SELECT COUNT(*),COALESCE(SUM(length(payload)),0) FROM clips");
+    Statement totals(db, "SELECT COUNT(*),COALESCE(SUM(length(payload)),0) FROM clips INDEXED BY clips_sizes");
     if (!totals || totals.step() != SQLITE_ROW) return false;
     amount = totals.number(0);
     bytes = totals.number(1);
@@ -151,7 +151,7 @@ bool storageUsage(sqlite3* db, int64_t& amount, int64_t& bytes) {
 
 bool prune(sqlite3* db, int64_t keep, int64_t backup = 0) {
     // Protect bound clips from both limits. Their slots would otherwise cascade away.
-    const auto ordinary = std::string("NOT ") + Library +
+    const auto ordinary = std::string("pinned=0 AND group_name='' AND keyword=''") +
         " AND id NOT IN (SELECT clip_id FROM shortcuts) AND id NOT IN (SELECT clip_id FROM favorite_trash)";
     const auto eligible = ordinary + " AND id NOT IN (?1,?2)";
     const auto oldest = "SELECT id FROM clips WHERE " + eligible + " ORDER BY copied ASC,id ASC";
@@ -272,6 +272,9 @@ bool Store::open() {
             "pinned INTEGER NOT NULL,title TEXT NOT NULL,preview TEXT NOT NULL,source TEXT NOT NULL,"
             "group_name TEXT NOT NULL,tags TEXT NOT NULL,keyword TEXT NOT NULL,payload BLOB NOT NULL);"
             "CREATE INDEX IF NOT EXISTS clips_copied ON clips(copied DESC,id DESC);"
+            "CREATE INDEX IF NOT EXISTS clips_sizes ON clips(length(payload));"
+            "CREATE INDEX IF NOT EXISTS clips_ordinary ON clips(copied DESC,id DESC) "
+            "WHERE pinned=0 AND group_name='' AND keyword='';"
             "CREATE TABLE IF NOT EXISTS shortcuts(slot INTEGER PRIMARY KEY CHECK(slot BETWEEN 1 AND 9),"
             "clip_id INTEGER NOT NULL REFERENCES clips(id) ON DELETE CASCADE);"
             "CREATE TABLE IF NOT EXISTS favorite_fs_commit(id INTEGER PRIMARY KEY CHECK(id=1),token TEXT NOT NULL);"
@@ -303,6 +306,34 @@ bool Store::open() {
     if (db_) sqlite3_close(db_);
     db_ = nullptr;
     return false;
+}
+
+// Capture workers attach only to a fully initialized database. They never
+// migrate, expire data on startup, or reconcile the user's Markdown files.
+bool Store::openHistoryWriter() {
+    if (db_) return historyWriter_;
+    const auto database = (folder_ / L"clipnest.sqlite3").u8string();
+    if (sqlite3_open_v2(database.c_str(), &db_, SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK) {
+        sqlite3_busy_timeout(db_, 2500);
+        sqlite3_limit(db_, SQLITE_LIMIT_LENGTH, static_cast<int>(MaxPayload + MiB));
+        if (execute(db_, "PRAGMA foreign_keys=ON;PRAGMA trusted_schema=OFF;PRAGMA cache_size=-512;PRAGMA synchronous=FULL;")) {
+            historyWriter_ = true;
+            fullRefresh_ = false;
+            watchChanges();
+            return true;
+        }
+    }
+    if (db_) sqlite3_close(db_);
+    db_ = nullptr;
+    return false;
+}
+
+ChangeSet Store::takeChanges() {
+    if (!historyWriter_) return {};
+    ChangeSet changes;
+    changes.ids.swap(dirty_);
+    changes.full = std::exchange(fullRefresh_, false);
+    return changes;
 }
 
 bool Store::openReadOnly() {
@@ -409,6 +440,7 @@ bool Store::readPreview(uint64_t id, Clip& clip) const {
 }
 
 bool Store::refresh() {
+    if (historyWriter_) return true;
     if (!fullRefresh_ && dirty_.empty()) return true;
     const bool all = fullRefresh_ || dirty_.size() > 256;
     // Fetch one extra character to distinguish a prefix from an exact fit.
@@ -1078,24 +1110,37 @@ bool Store::add(Clip clip, Payload payload, uint64_t* savedId) {
 
 bool Store::save(Clip clip, const Payload& payload, bool deduplicate, uint64_t* savedId) {
     if (savedId) *savedId = 0;
-    if (!db_ || !normalize(clip)) return false;
+    if (!db_ || (historyWriter_ && (clip.pinned || !deduplicate)) || !normalize(clip)) return false;
     const auto encoded = encodePayload(payload);
     if (encoded.empty()) return false;
 
     Transaction edit(db_);
     if (!edit) return false;
-    if (deduplicate && !items_.empty()) {
-        const auto id = items_.front().id;
+    if (deduplicate) {
+        // Resolve the most recent row under the write lock, including commits
+        // from other connections not yet displayed by the window.
+        int64_t id = 0;
+        {
+            Statement latest(db_, "SELECT id FROM clips WHERE NOT EXISTS "
+                "(SELECT 1 FROM favorite_trash WHERE clip_id=clips.id AND hidden=1) "
+                "ORDER BY copied DESC,id DESC LIMIT 1");
+            if (!latest) return false;
+            const auto step = latest.step();
+            if (step == SQLITE_ROW) id = latest.number(0);
+            else if (step != SQLITE_DONE) return false;
+        }
         // A user-authored template must not lose expansion on an identical copy.
-        const auto& recentSource = items_.front().source == manualSource ? items_.front().source : clip.source;
-        Statement recent(db_, "UPDATE clips SET copied=?,source=? WHERE id=? AND payload=?");
-        if (!recent || !recent.bind(1, clip.copied) || !recent.bind(2, recentSource) ||
-            !recent.bind(3, static_cast<int64_t>(items_.front().id)) || !recent.bind(4, encoded) ||
-            recent.step() != SQLITE_DONE) return false;
-        if (sqlite3_changes(db_) != 0) {
-            if (!edit.commit() || !refresh()) return false;
-            if (savedId) *savedId = id;
-            return true;
+        if (id) {
+            Statement recent(db_, "UPDATE clips SET copied=?,source=CASE WHEN source=? THEN source ELSE ? END "
+                                  "WHERE id=? AND payload=?");
+            if (!recent || !recent.bind(1, clip.copied) || !recent.bind(2, std::wstring(manualSource)) ||
+                !recent.bind(3, clip.source) || !recent.bind(4, id) || !recent.bind(5, encoded) ||
+                recent.step() != SQLITE_DONE) return false;
+            if (sqlite3_changes(db_) != 0) {
+                if (!edit.commit() || !refresh()) return false;
+                if (savedId) *savedId = static_cast<uint64_t>(id);
+                return true;
+            }
         }
     }
     NoteChanges files(favorites_, db_);

@@ -2,6 +2,7 @@
 #include "../src/clipboard.h"
 #include "../src/favorites.h"
 #include "../src/store.h"
+#include "../src/history_writer.h"
 #include <algorithm>
 #include <cstring>
 #include <shellapi.h>
@@ -22,6 +23,50 @@ static Clip note(std::wstring title, std::wstring text, bool pinned = true) {
 static Clip lookup(const Store& db, uint64_t id) {
     for (const auto& c : db.items()) if (c.id == id) return c;
     throw std::runtime_error("missing test clip");
+}
+
+static void writerQueue(const fs::path& path) {
+    Store db(path);
+    CHECK(db.open());
+    auto saved = note(L"protected", L"do not remove");
+    saved.copied = 10;
+    CHECK(db.add(saved, makeTextPayload(saved.text)));
+    const auto name = db.favoriteFile(1);
+    const auto stamp = fs::last_write_time(name);
+    auto item = note(L"old", L"old", false);
+    item.copied = 100;
+    for (int i = 0; i < 288; ++i) CHECK(db.add(item, makeTextPayload(item.text)));
+
+    HistoryWriter writer;
+    const auto submit = [&](int i) {
+        auto seq = std::to_wstring(i);
+        auto clip = note(seq, seq, false);
+        clip.copied = 200 + i;
+        auto data = makeTextPayload(seq);
+        CHECK(writer.submit(nullptr, WM_APP, path, clip, data));
+    };
+    for (int i = 0; i < 24; ++i) submit(i);
+    submit(23);
+    const auto changes = writer.collect(true);
+    CHECK(changes.saved == 25 && !changes.failed && !changes.changes.full);
+    CHECK(db.applyChanges(changes.changes) && db.lastRowsRead() == 24);
+    CHECK(db.items().size() == 301 && !db.find(2) && db.find(14));
+    auto newest = lookup(db, 313);
+    CHECK(newest.text == L"23");
+    newest.source = manualSource;
+    CHECK(db.update(newest));
+    submit(23);
+    submit(24);
+    // The writer must finish all accepted snapshots, including on immediate exit.
+    writer.stop();
+    const auto finalBatch = writer.collect();
+    CHECK(finalBatch.saved == 2 && !finalBatch.failed);
+    Store reopened(path);
+    CHECK(reopened.open() && reopened.items().size() == 301);
+    CHECK(lookup(reopened, 313).source == manualSource && lookup(reopened, 314).text == L"24");
+    CHECK(lookup(reopened, 1).pinned && fs::last_write_time(name) == stamp);
+    auto data = makeTextPayload(item.text);
+    CHECK(!writer.submit(nullptr, WM_APP, path, item, data) && plainText(data) == L"old");
 }
 
 static void longBody(const fs::path& path) {
@@ -489,6 +534,7 @@ static void bulkRecovery(const fs::path& root) {
 }
 
 void storageTests(const fs::path& root) {
+    writerQueue(root / L"writer");
     longBody(root / L"long");
     recovery(root / L"recovery");
     bulkRecovery(root / L"mass");

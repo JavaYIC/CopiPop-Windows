@@ -49,6 +49,8 @@ public:
 
     bool open();
     bool openReadOnly();
+    bool openHistoryWriter();
+    ChangeSet takeChanges();
     const std::filesystem::path& folder() const noexcept { return folder_; }
     bool readPreview(uint64_t id, Clip& clip) const;
     FavoriteView favoriteView() const;
@@ -109,7 +111,7 @@ private:
     void watchChanges();
     bool refresh();
     std::set<uint64_t> dirty_;
-    bool fullRefresh_ = true;
+    bool fullRefresh_ = true, historyWriter_ = false;
     size_t lastRowsRead_ = 0;
     bool materializeNotes(NoteChanges& files, bool all);
     using NoteStamps = std::map<int64_t, std::wstring>;

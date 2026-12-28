@@ -18,6 +18,7 @@
 #include "dialog.h"
 #include "favorites.h"
 #include "group_tree.h"
+#include "history_writer.h"
 #include "list_scroll.h"
 #include <unordered_map>
 #include "markdown.h"
@@ -56,6 +57,7 @@ constexpr UINT revealMessage = WM_APP + 2;
 constexpr UINT updateReadyMessage = WM_APP + 3;
 constexpr UINT thumbnailsReadyMessage = WM_APP + 4;
 constexpr UINT imageReadyMessage = WM_APP + 5, searchReadyMessage = WM_APP + 6;
+constexpr UINT historyReadyMessage = WM_APP + 7;
 constexpr UINT_PTR captureTimer = 1;
 constexpr UINT_PTR pasteTimer = 2;
 constexpr UINT_PTR updateCheckTimer = 3;
@@ -360,6 +362,7 @@ private:
     std::vector<uint64_t> selectedIds() const;
     void navigate(int delta);
     void capture();
+    void collectHistory(bool drain = false);
     void doCommand(int command);
     void actions(HWND anchor, bool forSelection, bool tray = false, bool onlyFilters = false);
     void edit(bool create, bool markdown = false);
@@ -379,6 +382,8 @@ private:
     void handleUpdateResult();
 
     Store store_;
+    HistoryWriter writer_;
+    bool refreshPending_ = false;
     HANDLE notesWatch_ = INVALID_HANDLE_VALUE;
     ULONGLONG notesRetryAt_ = 0;
     ImageThumbnails thumbnails_;
@@ -2125,6 +2130,18 @@ void App::handleUpdateResult() {
     status(L"更新失败。请检查网络和程序目录的写入权限后重试。", true);
 }
 
+void App::collectHistory(bool drain) {
+    if (!drain && (busy_ || groupDrag_)) return;
+    const auto batch = writer_.collect(drain);
+    if (batch.saved || batch.changes.full || refreshPending_) {
+        refreshPending_ = !store_.applyChanges(batch.changes);
+        if (refreshPending_) status(L"记录已保存，正在重试刷新列表。", true);
+        else if (!busy_ && !groupDrag_ && IsWindowVisible(window_)) refreshLibrary();
+        else contentDirty_ = true;
+    }
+    if (batch.failed) status(std::to_wstring(batch.failed) + L" 条剪贴记录保存失败，请检查容量和目录权限。", true);
+}
+
 void App::capture() {
     KillTimer(window_, captureTimer);
     Clip clip;
@@ -2137,6 +2154,9 @@ void App::capture() {
     case CaptureResult::Ignored:
         break;
     case CaptureResult::Captured:
+        if (writer_.submit(window_, historyReadyMessage, store_.folder(), clip, payload)) break;
+        // Preserve order and the clipboard snapshot under backpressure.
+        collectHistory(true);
         if (store_.capture(std::move(clip), std::move(payload))) {
             if (!busy_ && !groupDrag_ && IsWindowVisible(window_)) refreshLibrary();
             else contentDirty_ = true;
@@ -2375,6 +2395,7 @@ void App::bindCurrent(unsigned slot) {
         status(L"当前剪贴板为空、被占用或不支持此格式。", true);
         return;
     }
+    collectHistory(true);
     item.copied = std::time(nullptr);
     uint64_t id = 0;
     if (!store_.capture(item, std::move(payload), &id)) {
@@ -3220,7 +3241,9 @@ LRESULT App::process(UINT message, WPARAM wParam, LPARAM lParam) {
         break;
     case WM_CLIPBOARDUPDATE:
         captureAttempts_ = 0;
-        SetTimer(window_, captureTimer, 22, nullptr);
+        // Snapshot each available clipboard sequence promptly. Only retry
+        // when another process still has the clipboard open.
+        capture();
         return 0;
     case WM_TIMER:
         if (wParam == dragTimer && groupDrag_) {
@@ -3240,6 +3263,7 @@ LRESULT App::process(UINT message, WPARAM wParam, LPARAM lParam) {
             return 0;
         }
         if (wParam == notesTimer) {
+            collectHistory();
             if (!busy_ && !groupDrag_ && IsWindowVisible(window_) && contentDirty_) refreshLibrary();
             syncNotes(false);
         }
@@ -3255,6 +3279,9 @@ LRESULT App::process(UINT message, WPARAM wParam, LPARAM lParam) {
         return 0;
     case updateReadyMessage:
         handleUpdateResult();
+        return 0;
+    case historyReadyMessage:
+        collectHistory();
         return 0;
     case imageReadyMessage:
         if (auto result = imageLoader_.take()) {
@@ -3384,8 +3411,14 @@ LRESULT App::process(UINT message, WPARAM wParam, LPARAM lParam) {
         if (closing_) DestroyWindow(window_);
         else ShowWindow(window_, SW_HIDE);
         return 0;
+    case WM_QUERYENDSESSION:
+        collectHistory(true);
+        return TRUE;
     case WM_DESTROY:
         closing_ = true;
+        KillTimer(window_, captureTimer);
+        if (listen_) RemoveClipboardFormatListener(window_);
+        writer_.stop();
         if (favoritesOnly_) rememberFavorites();
         if (lastFavorites_) store_.saveFavoriteView(*lastFavorites_);
         KillTimer(window_, notesTimer);
@@ -3396,7 +3429,6 @@ LRESULT App::process(UINT message, WPARAM wParam, LPARAM lParam) {
         KillTimer(window_, updateCheckTimer);
         KillTimer(window_, updateApplyTimer);
         if (tray_.hWnd) notifyTray(false);
-        if (listen_) RemoveClipboardFormatListener(window_);
         for (size_t i = 0; i < openKeys_.size(); ++i)
             if (registeredKeys_[i]) UnregisterHotKey(window_, openKeys_[i].id());
         UnregisterHotKey(window_, queueHotkey);

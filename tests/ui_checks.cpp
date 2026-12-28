@@ -665,6 +665,7 @@ struct AppTests {
         CHECK(qa::sequence == sequenceBeforeToggle);
         qa::seedClipboard(L"new history while favorites hidden");
         app.capture();
+        app.collectHistory(true);
         CHECK(!IsWindowVisible(window) && app.contentDirty_);
         hotkey(favoritesHotkey);
         CHECK(IsWindowVisible(window) && app.favoritesOnly_ && app.current() == selectedId);
@@ -1086,7 +1087,8 @@ struct AppTests {
         auto size = app.store_.items().size();
         qa::seedClipboard(L"new visible capture");
         app.busy_ = true;
-        app.capture();
+        SendMessageW(window, WM_CLIPBOARDUPDATE, 0, 0);
+        app.collectHistory(true);
         CHECK(app.contentDirty_ && app.store_.items().size() == size + 1 && app.visible_.size() == size);
         app.busy_ = false;
         SendMessageW(window, WM_TIMER, notesTimer, 0);
