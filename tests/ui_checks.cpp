@@ -1129,6 +1129,17 @@ struct AppTests {
         app.rebuildCollections();
         app.rebuildList(4);
 
+        ShowWindow(window, SW_HIDE);
+        qa::seedClipboard(L"copy then open immediately");
+        SendMessageW(window, WM_CLIPBOARDUPDATE, 0, 0);
+        SendMessageW(window, WM_HOTKEY, paletteHotkey, 0);
+        app.collectHistory(true);
+        const auto latest = app.current();
+        CHECK(app.find(latest) && app.find(latest)->text == L"copy then open immediately");
+        CHECK(app.store_.erase(latest));
+        app.rebuildCollections();
+        app.rebuildList(4);
+
         const auto cycle = [&] {
             command(favoritesId);
             app.rebuildList(2);

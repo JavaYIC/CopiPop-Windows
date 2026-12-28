@@ -40,6 +40,11 @@ public:
         return true;
     }
 
+    bool pending() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return active_ || !pending_.empty() || ready_.saved || ready_.failed;
+    }
+
     Batch collect(bool drain = false) {
         std::unique_lock<std::mutex> lock(mutex_);
         if (drain) idle_.wait(lock, [this] { return !active_ && pending_.empty(); });

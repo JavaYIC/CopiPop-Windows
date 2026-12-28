@@ -53,7 +53,7 @@ public:
     bool openHistoryWriter();
     ChangeSet takeChanges();
     const std::filesystem::path& folder() const noexcept { return folder_; }
-    bool readPreview(uint64_t id, Clip& clip) const;
+    bool readPreview(uint64_t id, Clip& clip, bool* possibleTail = nullptr) const;
     FavoriteView favoriteView() const;
     bool saveFavoriteView(const FavoriteView& view);
     // Ordering within Favorites is independent of Clip::pinned (membership).

@@ -387,6 +387,7 @@ private:
     Store store_;
     HistoryWriter writer_;
     bool refreshPending_ = false;
+    std::optional<uint64_t> followFirst_;
     NoteWatch notesWatch_;
     LatestJob<NoteSnapshot> noteReader_;
     std::shared_ptr<const NoteIndex> noteIndex_;
@@ -2174,9 +2175,24 @@ void App::collectHistory(bool drain) {
     if (batch.saved || batch.changes.full || refreshPending_) {
         refreshPending_ = !store_.applyChanges(batch.changes);
         if (refreshPending_) status(L"记录已保存，正在重试刷新列表。", true);
-        else if (!busy_ && !groupDrag_ && IsWindowVisible(window_)) refreshLibrary();
-        else contentDirty_ = true;
+        else if (!busy_ && !groupDrag_ && IsWindowVisible(window_)) {
+            // If Ctrl+C was followed immediately by opening History, advance
+            // the initial selection only until the user moves or filters it.
+            const bool follow = followFirst_ && !favoritesOnly_ && current() == *followFirst_ &&
+                selectedIds().size() <= 1 && !hasQuery_ && activeFilters_.empty() &&
+                !historyViewport_.rowOffset && !SendMessageW(list_, LB_GETTOPINDEX, 0, 0);
+            if (follow && !store_.items().empty()) {
+                contentDirty_ = false;
+                rebuildCollections();
+                rebuildList(store_.items().front().id);
+                followFirst_ = current();
+            } else {
+                followFirst_.reset();
+                refreshLibrary();
+            }
+        } else contentDirty_ = true;
     }
+    if (followFirst_ && !writer_.pending()) followFirst_.reset();
     if (batch.failed) status(std::to_wstring(batch.failed) + L" 条剪贴记录保存失败，请检查容量和目录权限。", true);
 }
 
@@ -3045,7 +3061,11 @@ void App::show(Page page) {
     }
     const bool reopening = !IsWindowVisible(window_) || IsIconic(window_);
     if (page == Page::Resume) page = favoritesOnly_ ? Page::Favorites : Page::History;
-    selectPage(page, page == Page::History && (reopening || favoritesOnly_));
+    const bool newest = page == Page::History && (reopening || favoritesOnly_);
+    followFirst_.reset();
+    if (newest) collectHistory();
+    selectPage(page, newest);
+    if (newest && writer_.pending()) followFirst_ = current();
     ShowWindow(window_, IsIconic(window_) ? SW_RESTORE : SW_SHOW);
     SetForegroundWindow(window_);
     if (expanded_) SetFocus(expand_);
@@ -3220,6 +3240,7 @@ LRESULT App::process(UINT message, WPARAM wParam, LPARAM lParam) {
     case WM_SHOWWINDOW:
         if (!wParam) {
             if (groupDrag_) endGroupDrag();
+            followFirst_.reset();
             historyViewport_.releaseBuffer();
             if (image_) DeleteObject(std::exchange(image_, nullptr));
             imageId_ = 0;

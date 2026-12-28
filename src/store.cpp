@@ -433,11 +433,18 @@ bool Store::applyChanges(const ChangeSet& delta) {
     return refresh();
 }
 
-bool Store::readPreview(uint64_t id, Clip& clip) const {
+bool Store::readPreview(uint64_t id, Clip& clip, bool* possibleTail) const {
     if (!db_) return false;
-    Statement row(db_, (std::string("SELECT ") + Columns + " FROM clips WHERE id=?").c_str());
+    Statement row(db_, (std::string("SELECT ") + Columns + ",length(payload) FROM clips WHERE id=?").c_str());
     if (!row || !row.bind(1, static_cast<int64_t>(id)) || row.step() != SQLITE_ROW) return false;
     clip = readClip(row);
+    if (possibleTail) {
+        // At the 16K boundary a complete Unicode clipboard part needs the
+        // count, format, length and trailing NUL. Avoid loading it twice.
+        const auto minimum = 2 * sizeof(uint8_t) + sizeof(uint32_t) + (clip.text.size() + 1) * sizeof(wchar_t);
+        *possibleTail = clip.text.size() >= TextLimit - 1 && clip.kind != Kind::Image &&
+            (clip.kind == Kind::Files || row.number(10) > static_cast<int64_t>(minimum));
+    }
     return true;
 }
 

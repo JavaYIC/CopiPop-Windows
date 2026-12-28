@@ -75,13 +75,13 @@ public:
             for (auto id : ids) {
                 if (ticket.cancelled()) return Matches{};
                 Clip item;
-                if (!reader.readPreview(id, item)) { ok = false; continue; }
+                bool possibleTail = false;
+                if (!reader.readPreview(id, item, &possibleTail)) { ok = false; continue; }
                 if (search.matches(item)) {
                     found.ids.insert(id);
                     continue;
                 }
-                // Preview ends at 16K UTF-16 units, or one earlier at a surrogate.
-                if (item.text.size() < 16383 || item.kind == Kind::Image) continue;
+                if (!possibleTail) continue;
                 Payload payload;
                 if (reader.readPayload(id, payload) != PayloadRead::Loaded) { ok = false; continue; }
                 auto text = plainText(payload);
