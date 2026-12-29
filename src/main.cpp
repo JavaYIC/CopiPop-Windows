@@ -1612,7 +1612,8 @@ const Clip* App::maskClip(const Clip& saved) {
     label.pinned = saved.pinned;
     label.copied = saved.copied;
     label.group = saved.group;
-    label.title = L"敏感内容";
+    // Keep a safe name searchable, but a first-line title may itself contain a secret.
+    label.title = saved.title.empty() || sensitiveText(saved.title) ? L"敏感内容" : saved.title;
     label.text = L"预览已隐藏，可在隐私设置中更改。";
     return &label;
 }
@@ -2184,6 +2185,16 @@ void App::preview() {
     if (policy_.hide && clip && !multiple_ && !temporary && !masked_.count(clip->id) &&
         ((detail != clip && sensitiveText(detail->text)) || textPreview_.sensitive())) {
         detail = clip = maskClip(*clip);
+        // The list and search cache may still contain the original body prefix.
+        searchIndex_.forget(clip->id);
+        if (favoritesOnly_) {
+            const auto row = std::find_if(visible_.begin(), visible_.end(),
+                [clip](const HistoryRow& item) { return item.id == clip->id; });
+            if (row != visible_.end()) {
+                row->subtitle = clip->text;
+                InvalidateRect(list_, nullptr, FALSE);
+            }
+        }
         clearPrivatePreview();
         selectedPreview_ = {};
         possibleTail_ = false;

@@ -369,7 +369,8 @@ struct AppTests {
             CHECK(app.store_.add(existing,makeTextPayload(body),&stored));
             app.rebuildList(stored);
             waitForContent();
-            CHECK(app.previewTitle_ == L"敏感内容" && app.lastPreview_.find(L"4321")==std::wstring::npos);
+            CHECK(app.previewTitle_ == existing.title && app.lastPreview_.find(L"4321")==std::wstring::npos);
+            CHECK(app.display(stored)->title == existing.title);
             CHECK(controlText(app.body_).find(L"4321")==std::wstring::npos);
             Payload original;
             CHECK(app.store_.load(stored,original) && plainText(original)==body);
@@ -384,6 +385,40 @@ struct AppTests {
         app.refreshPrivacy();
         waitForContent();
         CHECK(app.lastPreview_.find(L"4321")==std::wstring::npos);
+        // An automatically generated title can be as sensitive as the body.
+        Clip unsafe;
+        unsafe.kind = Kind::Text;
+        unsafe.title = unsafe.text = L"654321";
+        uint64_t unsafeId = 0;
+        CHECK(app.store_.add(unsafe, makeTextPayload(unsafe.text), &unsafeId));
+        app.rebuildList(unsafeId);
+        CHECK(app.previewTitle_ == L"敏感内容" && app.display(unsafeId)->title == app.previewTitle_);
+
+        // A favorite's name remains visible and searchable, even for a late mask.
+        command(favoritesId);
+        app.openSearch();
+        for (size_t prefix : {0u, 520u}) {
+            Clip note;
+            note.kind = Kind::Markdown;
+            note.pinned = true;
+            note.title = prefix ? L"开发环境 Beta" : L"开发环境 Alpha";
+            note.text = L"PrivatePrefix " + std::wstring(prefix, L'x') + L"验证码 4321";
+            uint64_t noteId = 0;
+            CHECK(app.store_.add(note, makeTextPayload(note.text), &noteId));
+            SetWindowTextW(app.search_, prefix ? L"beta" : L"alpha");
+            waitForContent();
+            CHECK(app.favoritesOnly_ && app.current() == noteId && app.visible_.size() == 1);
+            CHECK(app.visible_.front().title == note.title && app.previewTitle_ == note.title);
+            CHECK(app.visible_.front().subtitle.find(L"已隐藏") != std::wstring::npos);
+            CHECK(app.lastPreview_.find(L"已隐藏") != std::wstring::npos);
+            SetWindowTextW(app.search_, L"privateprefix");
+            waitForContent();
+            CHECK(app.visible_.empty());
+        }
+        SetWindowTextW(app.search_, L"4321");
+        waitForContent();
+        CHECK(app.visible_.empty());
+        command(closeSearchId);
         CHECK(!DatabaseEncryption::inspect(app.store_.folder()/L"not-a-database"));
         CHECK(!DatabaseEncryption::inspect(app.store_.folder()));
     }

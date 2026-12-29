@@ -56,6 +56,13 @@ public:
 
     const std::vector<std::wstring>& terms() const { return terms_; }
 
+    void forget(uint64_t id) {
+        const auto it = cache_.find(id);
+        if (it == cache_.end()) return;
+        cachedChars_ -= it->second.size();
+        cache_.erase(it);
+    }
+
     bool matches(const Clip& clip) {
         if (terms_.empty()) return true;
         if (caseSensitive_) {
