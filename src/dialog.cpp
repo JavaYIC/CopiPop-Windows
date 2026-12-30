@@ -163,12 +163,13 @@ void drawButton(const DRAWITEMSTRUCT& item, HFONT font, int dpi) {
         pressed ? brand::tabTrack : hover ? brand::hoverSurface : quiet ? brand::panel : brand::background;
     const auto label = disabled ? brand::muted : primary ? brand::onAccent : brand::ink;
     const auto edge = primary || quiet ? color : hover && !disabled ? brand::outline : brand::line;
-    const auto d = u(brand::buttonDiameter);
+    const auto glyph = actionIcon(item);
+    const int d = glyph ? item.rcItem.bottom - item.rcItem.top : u(brand::buttonDiameter);
     ui::fill(item.hDC, item.rcItem, brand::panel);
     ui::drawFace(item.hDC, item.rcItem, d, color, edge);
     auto area = item.rcItem;
     const auto text = textOf(item.hwndItem);
-    if (const auto glyph = actionIcon(item)) {
+    if (glyph) {
         const auto old = SelectObject(item.hDC, font);
         SIZE extent{};
         GetTextExtentPoint32W(item.hDC, text.data(), static_cast<int>(text.size()), &extent);
@@ -204,10 +205,10 @@ void drawChoice(HWND control, HDC dc, bool combo) {
     GetClientRect(control, &r);
     ui::fill(dc, r, brand::panel);
     if (combo) {
-        ui::drawFace(dc, r, u(6), brand::fieldSurface, edge);
+        ui::drawFace(dc, r, u(15), brand::fieldSurface, edge);
         ui::drawIcon(dc, ui::Icon::Chevron, {r.right-u(17),r.top,r.right,r.bottom},
                      u(13), enabled ? brand::iconInk : brand::muted);
-        r.left += u(5);
+        r.left += u(7);
         r.right -= u(20);
     } else {
         const bool checked = SendMessageW(control, BM_GETCHECK, 0, 0) == BST_CHECKED;
@@ -630,6 +631,39 @@ struct KeySettings {
     bool error = false;
 };
 
+// Keep these as native static labels so their names remain available to
+// screen readers. Only the heading and its two pictograms are custom painted.
+void drawKeyLabel(const DRAWITEMSTRUCT& item, HFONT font, int dpi) {
+    const auto u = [dpi](int n) { return MulDiv(n, dpi, 96); };
+    const bool title = item.CtlID == 311;
+    const auto icon = title ? ui::Icon::Keyboard : item.CtlID == 312 ? ui::Icon::History : ui::Icon::Favorite;
+    const auto dc = item.hDC;
+    auto r = item.rcItem;
+    ui::fill(dc, r, title ? brand::fieldSurface : brand::panel);
+    if (title) {
+        ui::fill(dc, {r.left, r.bottom - 1, r.right, r.bottom}, brand::bayEdge);
+        RECT indent{0, 0, 15, 0};
+        MapDialogRect(GetParent(item.hwndItem), &indent);
+        r.left += indent.right;
+    }
+    const int side = std::min<int>(r.bottom - r.top, u(title ? 34 : 18));
+    const int y = (r.top + r.bottom - side) / 2;
+    const RECT badge{r.left, y, r.left + side, y + side};
+    if (title) ui::drawFace(dc, badge, side, brand::mintKey, brand::mintKey);
+    ui::drawIcon(dc, icon, badge, title ? u(21) : side, brand::iconInk, brand::gold);
+    r.left += side + u(title ? 11 : 8);
+
+    LOGFONTW face{};
+    HFONT bold = nullptr;
+    if (GetObjectW(font, sizeof(face), &face)) {
+        face.lfWeight = FW_SEMIBOLD;
+        if (title) face.lfHeight = -u(18);
+        bold = CreateFontIndirectW(&face);
+    }
+    ui::drawText(dc, bold ? bold : font, brand::ink, textOf(item.hwndItem), r);
+    if (bold) DeleteObject(bold);
+}
+
 void showKeySettings(HWND window, const OpenHotkeys& keys) {
     const auto select = [](HWND combo, UINT value) {
         const auto count = SendMessageW(combo, CB_GETCOUNT, 0, 0);
@@ -674,14 +708,18 @@ INT_PTR CALLBACK keySettingsProc(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
     auto state = reinterpret_cast<KeySettings*>(GetWindowLongPtrW(window, DWLP_USER));
     if (!state) return FALSE;
     if (msg == WM_DRAWITEM) {
-        drawButton(*reinterpret_cast<DRAWITEMSTRUCT*>(lp),
-            reinterpret_cast<HFONT>(SendMessageW(window, WM_GETFONT, 0, 0)), static_cast<int>(GetDpiForWindow(window)));
+        const auto& item = *reinterpret_cast<DRAWITEMSTRUCT*>(lp);
+        const auto font = reinterpret_cast<HFONT>(SendMessageW(window, WM_GETFONT, 0, 0));
+        const int dpi = static_cast<int>(GetDpiForWindow(window));
+        if (item.CtlType == ODT_STATIC) drawKeyLabel(item, font, dpi);
+        else if (item.CtlType == ODT_BUTTON) drawButton(item, font, dpi);
+        else return FALSE;
         return TRUE;
     }
     if (msg == WM_CTLCOLORDLG || msg == WM_CTLCOLORSTATIC) {
         const auto dc = reinterpret_cast<HDC>(wp);
         const int id = GetDlgCtrlID(reinterpret_cast<HWND>(lp));
-        const auto tone = id == 311 ? brand::accentInk : id == 320 ? (state->error ? brand::danger : brand::muted) :
+        const auto tone = id == 320 ? (state->error ? brand::danger : brand::muted) :
             id == 314 || id == 318 ? brand::muted : brand::ink;
         return reinterpret_cast<INT_PTR>(ui::textSurface(dc, tone, brand::panel));
     }

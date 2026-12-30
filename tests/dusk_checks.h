@@ -69,6 +69,30 @@ inline void checkDuskIcons() {
 inline void checkSettingsColors(HWND form) {
     using namespace clipnest;
     const auto u = [dpi = GetDpiForWindow(form)](int n) { return MulDiv(n, dpi, 96); };
+    for (int id : {311, 312, 316}) {
+        const auto control = GetDlgItem(form, id);
+        CHECK((GetWindowLongW(control, GWL_STYLE) & SS_TYPEMASK) == SS_OWNERDRAW);
+        CHECK(GetWindowTextLengthW(control) >= 4);
+        DRAWITEMSTRUCT label{};
+        label.CtlType = ODT_STATIC;
+        label.CtlID = id;
+        label.hwndItem = control;
+        label.itemAction = ODA_DRAWENTIRE;
+        CHECK(GetClientRect(control, &label.rcItem));
+        const int w = label.rcItem.right, h = label.rcItem.bottom;
+        TestSurface sample(w, h);
+        label.hDC = sample.dc;
+        SendMessageW(form, WM_DRAWITEM, id, reinterpret_cast<LPARAM>(&label));
+        if (id == 311) {
+            CHECK(sample.matching({0,0,w,h}, brand::mintKey) > u(60));
+            CHECK(GetPixel(sample.dc, w-1, 0) == brand::fieldSurface);
+            CHECK(GetPixel(sample.dc, w-1, h-1) == brand::bayEdge);
+        } else {
+            const RECT icon{0, 0, u(18), h};
+            CHECK(sample.matching(icon, brand::panel) < u(18)*h - 18);
+            CHECK(sample.matching({u(26), 0, w, h}, brand::panel) < (w-u(26))*h - 30);
+        }
+    }
     for (int id : {313,315,317,319,321,322,IDCANCEL,IDOK}) {
         const auto control = GetDlgItem(form, id);
         RECT bounds{};
@@ -101,6 +125,7 @@ inline void checkSettingsColors(HWND form) {
         const auto surface = id == IDOK ? RGB(255,183,92) : RGB(255,240,208);
         CHECK(s.matching(bounds, surface) > w*h/2);
         CHECK(GetPixel(s.dc,0,0) == brand::panel);
+        CHECK(GetPixel(s.dc, h/10, h/10) == brand::panel);
         const auto font = reinterpret_cast<HFONT>(SendMessageW(form, WM_GETFONT, 0, 0));
         wchar_t text[32]{};
         const int count = GetWindowTextW(control, text, ARRAYSIZE(text));
