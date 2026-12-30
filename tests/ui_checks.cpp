@@ -285,6 +285,36 @@ struct AppTests {
         CHECK(!app.imagePending_ && !app.longSearch_.pending() && !app.textPreview_.pending());
     }
 
+    void appIconChecks() {
+        const auto checkSize = [](HICON icon, int side) {
+            ICONINFO info{};
+            CHECK(icon && GetIconInfo(icon, &info));
+            BITMAP frame{};
+            const auto read = GetObjectW(info.hbmColor, sizeof(frame), &frame);
+            DeleteObject(info.hbmMask);
+            DeleteObject(info.hbmColor);
+            CHECK(read && frame.bmWidth == side && frame.bmHeight == side);
+            qa::TestSurface surface(side, side);
+            CHECK(DrawIconEx(surface.dc, 0, 0, icon, side, side, 0, nullptr, DI_NORMAL));
+            const int paper = surface.matching({0, 0, side, side}, brand::panel);
+            CHECK(paper > side && paper < side * side - side);
+        };
+
+        const auto original = app.dpi_;
+        RECT bounds{};
+        CHECK(GetWindowRect(window, &bounds));
+        for (int dpi : {96, 120, 144, 168, 192, original}) {
+            SendMessageW(window, WM_DPICHANGED, MAKELONG(dpi, dpi), reinterpret_cast<LPARAM>(&bounds));
+            CHECK(app.dpi_ == dpi);
+            const auto windowIcon = [&](WPARAM type) {
+                return reinterpret_cast<HICON>(SendMessageW(window, WM_GETICON, type, 0));
+            };
+            checkSize(windowIcon(ICON_SMALL), GetSystemMetricsForDpi(SM_CXSMICON, dpi));
+            checkSize(windowIcon(ICON_BIG), GetSystemMetricsForDpi(SM_CXICON, dpi));
+            checkSize(app.railIcon_.get(), MulDiv(30, dpi, 96));
+        }
+    }
+
     void captureStreamChecks() {
         qa::seedClipboard(L"locked");
         qa::clipboardBusy = true;
@@ -906,6 +936,7 @@ struct AppTests {
 
     void view(const wchar_t* name, int width = 1040, int height = 616, int dpi = 96) {
         app.dpi_ = dpi;
+        app.refreshIcons();
         app.fonts();
         SIZE frameSize{};
         CHECK(SetWindowSubclass(window, testFrame, 1, reinterpret_cast<DWORD_PTR>(&frameSize)));
@@ -2135,6 +2166,7 @@ struct AppTests {
         app.previous_ = {};
         ShowWindow(window, SW_SHOWNORMAL);
         CHECK(IsWindowVisible(window) && !app.listen_ && !app.tray_.hWnd);
+        appIconChecks();
         view(L"initial");
         seed();
         waitForContent();

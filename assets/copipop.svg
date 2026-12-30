@@ -1,19 +1,41 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
-  <title>CopiPop</title>
-  <desc>An ice-blue bubble P with an apricot dot on a navy rounded square.</desc>
-  <rect x="8" y="8" width="240" height="240" rx="54" fill="#16365B"/>
-  <path fill="#D5F4FF" fill-rule="evenodd" d="
-    M44.3 92.5
-    C44.3 70.4 59.2 55.1 80.5 54.4
-    C95.5 54 106.7 53.2 117.9 53.2
-    C157.2 53.2 188.9 78.3 189.3 116
-    C189.3 157.2 156.8 178.5 118.7 178.5
-    H105.2 L105.9 195.3
-    C107.1 212.1 97.3 224.4 81.6 224.4
-    H69.7 C54.4 224.4 44.3 214.7 44.3 195.7
-    C45.4 164.3 43.9 123.1 44.3 92.5 Z
-    M146.2 113.3
-    A25.6 25.6 0 1 1 95 113.3
-    A25.6 25.6 0 1 1 146.2 113.3 Z"/>
-  <circle cx="195.4" cy="53.4" r="25.3" fill="#FFAE65"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="512" height="512" aria-label="CopiPop 卷尾 P" role="img" stroke-linecap="round" stroke-linejoin="round">
+  <defs>
+    <linearGradient id="CopiPop-02-tail-taffy" gradientUnits="userSpaceOnUse" x1="99" y1="18" x2="168" y2="225">
+      <stop offset="0" stop-color="#FFD457"/>
+      <stop offset="0.33" stop-color="#FFB344"/>
+      <stop offset="0.68" stop-color="#FF9135"/>
+      <stop offset="1" stop-color="#ED6C25"/>
+    </linearGradient>
+    <radialGradient id="CopiPop-02-tail-drop" gradientUnits="userSpaceOnUse" cx="222" cy="17" r="27">
+      <stop offset="0" stop-color="#A4FBE2"/>
+      <stop offset="0.5" stop-color="#52D5B5"/>
+      <stop offset="1" stop-color="#1A9A83"/>
+    </radialGradient>
+    <clipPath id="CopiPop-02-tail-rim">
+      <path d="M70 86C70 41 99 22 141 22C194 22 228 52 228 100C228 151 193 180 146 180H132Q131 238 72 238C39 238 13 218 13 191C13 177 21 168 34 168C46 168 53 176 55 187C56 198 70 197 70 184Z"/>
+    </clipPath>
+  </defs>
+  <g transform="translate(1 6) scale(.975 .98)">
+    <path d="M70 86C70 41 99 22 141 22C194 22 228 52 228 100C228 151 193 180 146 180H132Q131 238 72 238C39 238 13 218 13 191C13 177 21 168 34 168C46 168 53 176 55 187C56 198 70 197 70 184ZM112 78Q111 57 125 66L140 78Q151 75 162 78L178 65Q192 57 190 78L190 105C192 125 175 136 151 136C126 136 110 125 112 105Z" fill="url(#CopiPop-02-tail-taffy)" fill-rule="evenodd"/>
+    <g clip-path="url(#CopiPop-02-tail-rim)">
+      <path d="M130 163C184 170 217 140 226 99L237 155L168 204L128 194Z" fill="#D96224" opacity="0.48"/>
+      <path d="M76 143L76 84Q76 32 139 29C167 28 194 39 207 58" fill="none" stroke="#FFE897" stroke-width="9" opacity="0.9"/>
+      <path d="M24 191Q32 235 92 226Q118 219 128 194" fill="none" stroke="#D96124" stroke-width="10" opacity="0.47"/>
+      <path d="M91 69Q105 43 135 44" fill="none" stroke="#FFF5C7" stroke-width="9" opacity="0.92"/>
+      <ellipse cx="151" cy="44" rx="4.5" ry="4.5" fill="#FFF6C9"/>
+      <path d="M205 122Q193 151 153 153" fill="none" stroke="#FFCF62" stroke-width="4.8" opacity="0.7"/>
+      <path d="M87 94L87 123" fill="none" stroke="#FFDA87" stroke-width="5.5" opacity="0.65"/>
+      <path d="M1 152H47L65 187Q37 190 34 230L1 222Z" fill="#FFF6DE"/>
+      <path d="M50 190Q30 193 29 215" fill="none" stroke="#FFD7A0" stroke-width="6.2"/>
+      <path d="M42 222Q57 214 58 192L75 186Q73 213 54 234Z" fill="#BD5425" opacity="0.58"/>
+      <path d="M72 242Q93 206 82 186L98 182Q113 205 95 242Z" fill="#C15C22" opacity="0.58"/>
+      <path d="M125 162L125 183Q125 202 109 218" fill="none" stroke="#DE6021" stroke-width="6" opacity="0.54"/>
+    </g>
+    <path d="M70 86C70 41 99 22 141 22C194 22 228 52 228 100C228 151 193 180 146 180H132Q131 238 72 238C39 238 13 218 13 191C13 177 21 168 34 168C46 168 53 176 55 187C56 198 70 197 70 184Z" fill="none" stroke="#783B1C" stroke-width="8.4"/>
+    <path d="M107 90Q105 50 126 60L141 73Q151 70 162 73L179 59Q197 49 195 92" fill="none" stroke="#B34F1D" stroke-width="6" opacity="0.57"/>
+    <path d="M115 118Q131 158 182 131" fill="none" stroke="#FFE489" stroke-width="7" opacity="0.86"/>
+    <path d="M112 78Q111 57 125 66L140 78Q151 75 162 78L178 65Q192 57 190 78L190 105C192 125 175 136 151 136C126 136 110 125 112 105Z" fill="none" stroke="#783B1C" stroke-width="7.2"/>
+  </g>
+  <ellipse cx="228" cy="25" rx="15.5" ry="15.5" fill="url(#CopiPop-02-tail-drop)" stroke="#195B50" stroke-width="7"/>
+  <ellipse cx="223" cy="20" rx="5.4" ry="3.3" fill="#FFFFFF" opacity="0.9" transform="rotate(-37 223 20)"/>
 </svg>

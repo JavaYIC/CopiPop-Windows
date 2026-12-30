@@ -52,6 +52,7 @@
 #include <string_view>
 #include <system_error>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -325,6 +326,20 @@ struct HistoryViewport {
     }
 };
 
+// Each optical size is a separate frame of resource 101. Do not stretch a
+// shared 32px icon down to the notification area or up to a high-DPI rail.
+struct ReleaseIcon {
+    void operator()(HICON icon) const noexcept { DestroyIcon(icon); }
+};
+using OwnedIcon = std::unique_ptr<std::remove_pointer_t<HICON>, ReleaseIcon>;
+
+OwnedIcon appIcon(int pixels) {
+    HICON icon = nullptr;
+    if (FAILED(LoadIconWithScaleDown(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(101),
+                                     pixels, pixels, &icon))) return {};
+    return OwnedIcon(icon);
+}
+
 class App {
 public:
     explicit App(std::filesystem::path folder) : store_(folder), thumbnails_(std::move(folder)) {}
@@ -345,6 +360,7 @@ private:
     int u(int px) const { return MulDiv(px, dpi_, 96); }
     HWND child(DWORD ex, const wchar_t* cls, const wchar_t* title, DWORD style, int id = 0, HWND parent = nullptr);
     bool initialize();
+    void refreshIcons();
     void fonts();
     void layout();
     static LRESULT CALLBACK railProc(HWND rail, UINT message, WPARAM wParam, LPARAM lParam);
@@ -495,7 +511,7 @@ private:
     HFONT font_ = nullptr, strong_ = nullptr, small_ = nullptr, heading_ = nullptr;
     HFONT wordmark_ = nullptr, glyph_ = nullptr, glyphSmall_ = nullptr, bodyFont_ = nullptr;
     HFONT section_ = nullptr, rowFont_ = nullptr, tileFont_ = nullptr;
-    HICON icon_ = nullptr;
+    OwnedIcon railIcon_, windowIcon_, smallIcon_, trayIcon_;
     HBITMAP image_ = nullptr;
     uint64_t imageId_ = 0;
     ImageInfo imageInfo_{};
@@ -601,7 +617,6 @@ HWND App::create(HINSTANCE instance) {
     cls.lpfnWndProc = windowProc;
     cls.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     cls.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(101));
-    cls.hIconSm = cls.hIcon;
     // A composited child needs a private window class without CS_PARENTDC.
     WNDCLASSW rail{};
     rail.style = CS_DBLCLKS;
@@ -643,12 +658,24 @@ HWND App::child(DWORD ex, const wchar_t* cls, const wchar_t* title, DWORD style,
     return handle;
 }
 
+void App::refreshIcons() {
+    // Keep the old handle valid until Windows stops using it.
+    const auto replace = [&](OwnedIcon& current, WPARAM kind, int metric) {
+        if (auto next = appIcon(GetSystemMetricsForDpi(metric, dpi_))) {
+            SendMessageW(window_, WM_SETICON, kind, reinterpret_cast<LPARAM>(next.get()));
+            current = std::move(next);
+        }
+    };
+    replace(windowIcon_, ICON_BIG, SM_CXICON);
+    replace(smallIcon_, ICON_SMALL, SM_CXSMICON);
+    if (auto next = appIcon(u(30))) railIcon_ = std::move(next);
+}
+
 bool App::initialize() {
     policy_ = store_.privacy();
     privacy_.configure(policy_);
     dpi_ = static_cast<int>(GetDpiForWindow(window_));
-    const auto instance = GetModuleHandleW(nullptr);
-    icon_ = LoadIconW(instance, MAKEINTRESOURCEW(101));
+    refreshIcons();
     // One native clipping parent floats above the list and search controls.
     railHost_ = child(WS_EX_CONTROLPARENT | WS_EX_COMPOSITED, railClass, L"", WS_CLIPCHILDREN, railHostId);
     if (!railHost_) return false;
@@ -983,7 +1010,7 @@ void App::drawRail(HDC dc) {
     if (railOpen_ || railMotion_.running())
         fill(dc, RECT{rail_.right - stroke, 0, rail_.right, rail_.bottom}, railTint(bayEdge));
     const int brandY = pocket_.navTop / 2;
-    DrawIconEx(dc, (pocket_.strip - u(30)) / 2, brandY - u(15), icon_, u(30), u(30), 0, nullptr, DI_NORMAL);
+    DrawIconEx(dc, (pocket_.strip - u(30)) / 2, brandY - u(15), railIcon_.get(), u(30), u(30), 0, nullptr, DI_NORMAL);
     if (!railOpen_ && !railMotion_.running()) return;
     if (favoritesOnly_) {
         const auto thumb = groupScroll_.thumb();
@@ -1568,7 +1595,7 @@ void App::drawHistoryRow(HDC dc, const RECT& area, size_t index, bool highlighte
             OffsetRect(&ears, 0, -u(hover ? 8 : 6));
             ui::drawIcon(dc, ui::Icon::Ears, ears, size, panel, apricot);
         }
-        if (!image) sea::paintBadge(dc, tile, row.badge, highlighted, tileFont_, strong_, icon_);
+        if (!image) sea::paintBadge(dc, tile, row.badge, highlighted, tileFont_, strong_, railIcon_.get());
     }
     int right = card.right - u(narrow ? 9 : 14);
     const bool saved = row.pinned && !favoritesOnly_;
@@ -1899,7 +1926,10 @@ void App::notifyTray(bool add) {
     tray_.uID = 1;
     tray_.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     tray_.uCallbackMessage = trayMessage;
-    tray_.hIcon = icon_;
+    // The notification area stays on the system display when the palette moves.
+    if (auto next = appIcon(GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForSystem())))
+        trayIcon_ = std::move(next);
+    tray_.hIcon = trayIcon_.get();
     Shell_NotifyIconW(NIM_ADD, &tray_);
 }
 
@@ -4047,6 +4077,7 @@ LRESULT App::process(UINT message, WPARAM wParam, LPARAM lParam) {
     case WM_DPICHANGED: {
         alignHistory();
         dpi_ = HIWORD(wParam);
+        refreshIcons();
         fonts();
         const auto& target = *reinterpret_cast<const RECT*>(lParam);
         SetWindowPos(window_, nullptr, target.left, target.top, target.right - target.left,
