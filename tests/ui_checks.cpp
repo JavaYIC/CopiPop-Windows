@@ -164,6 +164,8 @@ static RECT relativeBox(HWND parent, HWND child) {
 }
 
 static void checkBounds(HWND parent) {
+    const auto rail = FindWindowExW(parent, nullptr, clipnest::railClass, nullptr);
+    if (rail && IsWindowVisible(rail)) checkBounds(rail);
     RECT area{};
     GetClientRect(parent, &area);
     for (auto child = GetWindow(parent, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
@@ -179,6 +181,15 @@ static void checkBounds(HWND parent) {
             const auto bounds = relativeBox(parent, other);
             RECT overlap{};
             if (IntersectRect(&overlap, &r, &bounds)) {
+                // Only the floating rail may cover the list, search or active filter.
+                const auto id = GetDlgCtrlID(other);
+                if (child == rail && (id == clipnest::listId || id == clipnest::searchId ||
+                                      id == clipnest::filterSummaryId)) {
+                    const POINT covered{overlap.left + (overlap.right - overlap.left) / 2,
+                                        overlap.top + (overlap.bottom - overlap.top) / 2};
+                    CHECK(ChildWindowFromPointEx(parent, covered, CWP_SKIPINVISIBLE) == rail);
+                    continue;
+                }
                 std::fprintf(stderr, "overlap: control %d and %d, region (%ld,%ld,%ld,%ld)\n",
                              GetDlgCtrlID(child), GetDlgCtrlID(other),
                              overlap.left, overlap.top, overlap.right, overlap.bottom);
@@ -186,7 +197,8 @@ static void checkBounds(HWND parent) {
             }
         }
         const POINT center{(r.left + r.right) / 2, (r.top + r.bottom) / 2};
-        CHECK(ChildWindowFromPointEx(parent, center, CWP_SKIPINVISIBLE) == child);
+        const auto hit = ChildWindowFromPointEx(parent, center, CWP_SKIPINVISIBLE);
+        CHECK(hit == child || (rail && hit == rail && relativeBox(parent, rail).right > center.x));
     }
 }
 
@@ -707,7 +719,16 @@ struct AppTests {
         if (!app.expanded_) {
             const auto nav = qa::relativeBox(window, app.history_);
             CHECK(hit((nav.left + nav.right) / 2, (nav.top + nav.bottom) / 2) == HTCLIENT);
-            if (app.searching_) CHECK(hit(app.searchBox_.left + app.u(12), app.searchBox_.top + app.u(12)) == HTCLIENT);
+            if (app.searching_) {
+                const int y = app.searchBox_.top + app.u(12);
+                CHECK(hit(app.searchBox_.right - app.u(48), y) == HTCLIENT);
+                if (app.railOpen_) {
+                    POINT masked{app.searchBox_.left + app.u(42), y};
+                    CHECK(ChildWindowFromPointEx(window, masked, CWP_SKIPINVISIBLE) == app.railHost_);
+                    CHECK(ClientToScreen(window, &masked));
+                    CHECK(SendMessageW(app.railHost_, WM_NCHITTEST, 0, MAKELPARAM(masked.x, masked.y)) == HTCAPTION);
+                }
+            }
         }
         if (!shots.empty() && name) {
             for (int i = 0; i < 15; ++i) { qa::pump(); Sleep(5); }
@@ -1009,7 +1030,7 @@ struct AppTests {
         const auto bitmap = CreateBitmap(w, h, 1, 32, nullptr);
         CHECK(item.hDC && bitmap);
         const auto old = SelectObject(item.hDC, bitmap);
-        CHECK(SendMessageW(window, WM_DRAWITEM, item.CtlID, reinterpret_cast<LPARAM>(&item)));
+        CHECK(SendMessageW(app.railHost_, WM_DRAWITEM, item.CtlID, reinterpret_cast<LPARAM>(&item)));
         const auto pixel = [&](int x, int y) { return GetPixel(item.hDC, x, y); };
         const bool focus = (state & ODS_FOCUS) && !(state & ODS_NOFOCUSRECT);
         CHECK(pixel(0, 0) == brand::bayRail && pixel(w/2, 0) == face);
@@ -1040,6 +1061,7 @@ struct AppTests {
     // Exercise the real input filter and WM_TIMER without moving the user's pointer.
     void railPointer(HWND hit, UINT event = WM_MOUSEMOVE, bool settle = true) {
         POINT point{app.u(28), app.u(28)};
+        if (hit == app.list_) point.x = app.listBox_.right - app.listBox_.left - app.u(20);
         CHECK(ClientToScreen(hit, &point));
         qa::cursorPoint = point;
         qa::cursorTarget = hit;
@@ -1048,7 +1070,10 @@ struct AppTests {
         msg.message = event;
         msg.pt = point;
         CHECK(!app.handleInput(msg));
-        if (settle) SendMessageW(window, WM_TIMER, railTimer, 0);
+        if (settle) {
+            SendMessageW(window, WM_TIMER, railTimer, 0);
+            app.advanceRail(RailMotion::Clock::now() + std::chrono::seconds(1));
+        }
         qa::cursorTarget = nullptr;
     }
 
@@ -1057,19 +1082,74 @@ struct AppTests {
         CHECK(app.railPending_);
         qa::cursorTarget = hit;
         const auto until = GetTickCount64() + 2500;
-        while (app.railPending_ && GetTickCount64() < until) {
-            qa::pump();
-            Sleep(2);
+        const auto list = qa::relativeBox(window, app.list_);
+        const auto buffer = app.historyViewport_.buffer;
+        const auto initialClip = app.current();
+        const auto search = app.searchBox_;
+        const auto card = app.card_;
+        const auto opening = !app.railOpen_;
+        auto last = app.rail_.right;
+        int frames = 0;
+        bool stable = true;
+        const auto start = RailMotion::Clock::now();
+        while ((app.railPending_ || app.railMotion_.running()) && GetTickCount64() < until) {
+            if (app.railMotion_.running()) {
+                MSG message{};
+                if (app.pollRailMessage(message)) {
+                    TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                }
+            } else {
+                MsgWaitForMultipleObjectsEx(0, nullptr, 50, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                qa::pump();
+            }
+            const auto actual = qa::relativeBox(window, app.list_);
+            stable = stable && EqualRect(&list, &actual) && EqualRect(&card, &app.card_) &&
+                     EqualRect(&search, &app.searchBox_) && (opening ? app.rail_.right >= last : app.rail_.right <= last);
+            if (app.rail_.right != last) ++frames;
+            last = app.rail_.right;
         }
         qa::cursorTarget = nullptr;
-        CHECK(!app.railPending_);
+        CHECK(stable && !app.railPending_ && !app.railMotion_.running() && GetTickCount64() < until);
+        CHECK(app.current() == initialClip && (!buffer || buffer == app.historyViewport_.buffer));
+        CHECK(app.railOpen_ == opening && frames > 0);
+        const double duration = std::chrono::duration<double, std::milli>(RailMotion::Clock::now() - start).count();
+        std::printf("Rail %s: %d widths over %.0f ms including hover delay. List stationary.\n",
+                    opening ? "in" : "out", frames, duration);
+    }
+
+    void railMotionChecks() {
+        using namespace std::chrono_literals;
+        RailMotion motion;
+        const RailMotion::Time start{};
+        motion.start(true, true, start);
+        motion.advance(start + 10ms);
+        const auto first = motion.position();
+        motion.advance(start + 90ms);
+        const auto halfway = motion.position();
+        CHECK(first > 0 && first < 0.03 && halfway > 0.3 && halfway < 0.8);
+        motion.start(false, true, start + 90ms);
+        CHECK(motion.position() == halfway);
+        motion.advance(start + 130ms);
+        const auto retreat = motion.position();
+        CHECK(retreat > 0 && retreat < halfway);
+        motion.start(true, true, start + 130ms);
+        CHECK(motion.position() == retreat);
+        motion.advance(start + 1s);
+        CHECK(!motion.running() && motion.position() == 1.0);
+        motion.start(false, false, start + 1s);
+        CHECK(!motion.running() && motion.position() == 0.0);
     }
 
     void sunnyBayChecks() {
+        railMotionChecks();
         // Measure the native client, not the Windows resize border around it.
         view(nullptr, 1142, 697);
         CHECK(!app.railOpen_ && app.rail_.right == 66 && app.sidebar_.right == 523);
-        CHECK(!GetDlgItem(window, 278) && !IsWindowVisible(app.typeButtons_[0]));
+        CHECK(!GetDlgItem(window, 278) && !GetDlgItem(app.railHost_, 278) && !IsWindowVisible(app.typeButtons_[0]));
+        CHECK(IsWindow(app.railHost_) && GetParent(app.history_) == app.railHost_ && GetParent(app.tree_.window) == app.railHost_);
+        const auto originalList = qa::relativeBox(window, app.list_);
+        const auto originalSearch = qa::relativeBox(window, app.search_);
         const auto preview = app.imageBox_;
         railPointer(app.history_, WM_MOUSEMOVE, false);
         CHECK(!app.railOpen_ && app.railPending_);
@@ -1085,12 +1165,21 @@ struct AppTests {
         waitForRail(window, WM_NCMOUSEMOVE);
         CHECK(app.railOpen_ && app.rail_.right == 205 && app.sidebar_.right == 523);
         CHECK(EqualRect(&preview, &app.imageBox_));
+        const auto currentList = qa::relativeBox(window, app.list_);
+        const auto currentSearch = qa::relativeBox(window, app.search_);
+        CHECK(EqualRect(&originalList, &currentList) && EqualRect(&originalSearch, &currentSearch));
+        CHECK(currentList.left < app.rail_.right && currentList.right > app.rail_.right);
+        const POINT covered{currentList.left + 20, currentList.top + 95};
+        const POINT uncovered{currentList.right - 20, currentList.top + 95};
+        CHECK(ChildWindowFromPointEx(window, covered, CWP_SKIPINVISIBLE) == app.railHost_);
+        CHECK(ChildWindowFromPointEx(window, uncovered, CWP_SKIPINVISIBLE) == app.list_);
         railPointer(app.list_, WM_MOUSEMOVE, false);
         CHECK(app.railPending_ && app.railOpen_);
         railPointer(app.typeButtons_[1], WM_MOUSELEAVE);
         CHECK(!app.railPending_ && app.railOpen_); // crossing children cancels a pending close
         waitForRail(app.list_, WM_MOUSELEAVE);
         CHECK(!app.railOpen_);
+        CHECK(ChildWindowFromPointEx(window, covered, CWP_SKIPINVISIBLE) == app.list_);
         railPointer(app.history_);
         checkNavigationCorners(app.history_, 0, brand::bayNavigation);
         checkNavigationCorners(app.history_, ODS_SELECTED, brand::selectedInk);
@@ -1104,6 +1193,8 @@ struct AppTests {
         const auto pixel = [&](int x, int y) {
             SetViewportOrgEx(dc, -x, -y, nullptr);
             app.draw(dc);
+            if (x < app.rail_.right)
+                SendMessageW(app.railHost_, WM_PRINTCLIENT, reinterpret_cast<WPARAM>(dc), PRF_CLIENT);
             return GetPixel(dc, x, y);
         };
         CHECK(pixel(4, 70) == RGB(237,244,253));
@@ -1148,6 +1239,8 @@ struct AppTests {
             const auto wide = app.rail_.right;
             const auto card = app.card_;
             const auto top = app.listBox_.top;
+            const auto fixedList = qa::relativeBox(window, app.list_);
+            const auto fixedSearch = app.searchBox_;
             checkNavigationCorners(app.favorites_, 0, brand::bayNavigation);
             checkNavigationCorners(app.favorites_, ODS_FOCUS, brand::bayNavigation);
             app.historyViewport_.rowOffset = 7;
@@ -1156,10 +1249,15 @@ struct AppTests {
             CHECK(!app.railOpen_ && app.rail_.right == app.u(66) && app.current() == 2);
             CHECK(!IsWindowVisible(app.tree_.window) && !IsWindowVisible(app.addGroup_));
             CHECK(EqualRect(&card, &app.card_) && app.listBox_.top == top);
+            const auto compactList = qa::relativeBox(window, app.list_);
+            CHECK(EqualRect(&fixedList, &compactList) && EqualRect(&fixedSearch, &app.searchBox_));
             checkNavigationCorners(app.favorites_, ODS_FOCUS | ODS_NOFOCUSRECT, brand::bayNavigation);
             qa::checkBounds(window);
             railPointer(app.favorites_);
             CHECK(app.railOpen_ && app.rail_.right == wide && wide > app.u(66));
+            const auto wideList = qa::relativeBox(window, app.list_);
+            CHECK(EqualRect(&wideList, &fixedList) && EqualRect(&fixedSearch, &app.searchBox_));
+            CHECK(fixedList.left < app.rail_.right && fixedList.left == app.u(66) + app.u(9));
             CHECK(IsWindowVisible(app.tree_.window) && IsWindowVisible(app.addGroup_));
             CHECK(app.historyViewport_.rowOffset == 7 && app.historyViewport_.wheelRemainder == 13);
             app.alignHistory();
@@ -1181,6 +1279,7 @@ struct AppTests {
         app.busy_ = false;
         CHECK(app.railPending_);
         SendMessageW(window, WM_TIMER, railTimer, 0);
+        app.advanceRail(RailMotion::Clock::now() + std::chrono::seconds(1));
         qa::cursorTarget = nullptr;
         CHECK(!app.railOpen_);
         railPointer(app.favorites_);
@@ -1716,7 +1815,8 @@ struct AppTests {
         cycle();
         const auto process = GetCurrentProcess();
         const auto gdi = GetGuiResources(process, GR_GDIOBJECTS), user = GetGuiResources(process, GR_USEROBJECTS);
-        CHECK(gdi && user);
+        DWORD handles = 0, afterHandles = 0;
+        CHECK(gdi && user && GetProcessHandleCount(process, &handles));
         for (int i = 0; i < 40; ++i) {
             cycle();
             if (i % 5 == 0) {
@@ -1730,8 +1830,10 @@ struct AppTests {
         qa::pump();
         const auto afterGdi = GetGuiResources(process, GR_GDIOBJECTS);
         const auto afterUser = GetGuiResources(process, GR_USEROBJECTS);
-        std::printf("40 UI cycles GDI %lu -> %lu, USER %lu -> %lu\n", gdi, afterGdi, user, afterUser);
-        CHECK(afterGdi <= gdi + 4 && afterUser <= user + 4);
+        CHECK(GetProcessHandleCount(process, &afterHandles));
+        std::printf("40 UI cycles GDI %lu -> %lu, USER %lu -> %lu, handles %lu -> %lu\n",
+                    gdi, afterGdi, user, afterUser, handles, afterHandles);
+        CHECK(afterGdi <= gdi + 4 && afterUser <= user + 4 && afterHandles <= handles + 8);
     }
 
     void run() {

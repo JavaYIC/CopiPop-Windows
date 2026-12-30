@@ -28,6 +28,7 @@
 #include "note_snapshot.h"
 #include "note_watch.h"
 #include "paste_target.h"
+#include "rail_motion.h"
 #include "sea_badges.h"
 #include "store.h"
 #include "search.h"
@@ -58,6 +59,7 @@ using namespace brand;
 
 // Share the singleton identity with builds published under the previous name.
 constexpr wchar_t windowClass[] = L"ClipNest.Palette.1";
+constexpr wchar_t railClass[] = L"CopiPop.Rail";
 constexpr wchar_t instanceMutex[] = L"Local\\ClipNest.Palette.1";
 constexpr UINT trayMessage = WM_APP + 1;
 constexpr UINT revealMessage = WM_APP + 2;
@@ -83,6 +85,8 @@ constexpr UINT_PTR feedbackTimer = 5, resultTimer = 8;
 constexpr UINT_PTR notesTimer = 6;
 constexpr UINT_PTR dragTimer = 7;
 constexpr UINT_PTR railTimer = 9;
+constexpr int railHostId = 107;
+constexpr int compactRailWidth = 66;
 constexpr int openNotesId = 270, changeNotesId = 271, locateNoteId = 272, syncNotesId = 273;
 constexpr int createGroupId = 274, renameGroupId = 275, deleteGroupId = 276;
 constexpr int groupTreeId = 277, childGroupId = 279, addGroupId = 280;
@@ -310,6 +314,7 @@ public:
     void startMonitoring();
     auto encryptionRequest() const { return pendingEncryption_; }
     HWND create(HINSTANCE instance);
+    int nextMessage(MSG& message);
     bool handleInput(const MSG& message);
     void show(Page page = Page::Resume);
 
@@ -320,16 +325,23 @@ private:
                                         UINT_PTR subclass, DWORD_PTR context);
     LRESULT process(UINT message, WPARAM wParam, LPARAM lParam);
     int u(int px) const { return MulDiv(px, dpi_, 96); }
-    HWND child(DWORD ex, const wchar_t* cls, const wchar_t* title, DWORD style, int id = 0);
-    void initialize();
+    HWND child(DWORD ex, const wchar_t* cls, const wchar_t* title, DWORD style, int id = 0, HWND parent = nullptr);
+    bool initialize();
     void fonts();
-    void layout(bool railOnly = false);
+    void layout();
+    static LRESULT CALLBACK railProc(HWND rail, UINT message, WPARAM wParam, LPARAM lParam);
+    void layoutRail();
+    void positionRail();
+    void advanceRail(RailMotion::Time now = RailMotion::Clock::now());
+    bool pollRailMessage(MSG& message);
+    void drawRail(HDC dc);
+    COLORREF railTint(COLORREF tone, COLORREF base = bayRail) const;
     bool overRail(POINT screen) const;
     bool pointerOnRail() const;
     void trackRail(const MSG& message);
     void cancelRailTimer();
     void scheduleRail(bool inside);
-    void setRailOpen(bool open);
+    void setRailOpen(bool open, bool animate = false);
     bool railControl(HWND control) const;
     void draw(HDC dc);
     void drawFolder(HDC dc, int x, int y, COLORREF color, bool add = false) const;
@@ -489,6 +501,10 @@ private:
     std::optional<FavoriteView> lastFavorites_;
     GroupTree tree_;
     HWND addGroup_ = nullptr;
+    HWND railHost_ = nullptr;
+    int fullRailWidth_ = 0;
+    RailMotion railMotion_;
+    RailFrameClock railFrames_;
     bool railOpen_ = false, railPending_ = false, railKeyboard_ = false;
     bool rootOnly_ = false, favoriteLayout_ = true;
     struct GroupDrag {
@@ -569,6 +585,14 @@ HWND App::create(HINSTANCE instance) {
     cls.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     cls.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(101));
     cls.hIconSm = cls.hIcon;
+    // A composited child needs a private window class without CS_PARENTDC.
+    WNDCLASSW rail{};
+    rail.style = CS_DBLCLKS;
+    rail.hInstance = instance;
+    rail.hCursor = cls.hCursor;
+    rail.lpszClassName = railClass;
+    rail.lpfnWndProc = railProc;
+    if (!RegisterClassW(&rail) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return nullptr;
     if (!RegisterClassExW(&cls)) return nullptr;
     previous_ = PasteTarget::from(GetForegroundWindow(), nullptr);
     constexpr DWORD style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
@@ -593,40 +617,44 @@ HWND App::create(HINSTANCE instance) {
     return window;
 }
 
-HWND App::child(DWORD ex, const wchar_t* cls, const wchar_t* title, DWORD style, int id) {
-    auto handle = CreateWindowExW(ex, cls, title, WS_CHILD | WS_VISIBLE | style, 0, 0, 0, 0, window_,
+HWND App::child(DWORD ex, const wchar_t* cls, const wchar_t* title, DWORD style, int id, HWND parent) {
+    auto handle = CreateWindowExW(ex, cls, title, WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | style,
+        0, 0, 0, 0, parent ? parent : window_,
         reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), GetModuleHandleW(nullptr), nullptr);
     if (handle && lstrcmpW(cls, L"BUTTON") == 0) SetWindowSubclass(handle, ui::trackButton, id, 0);
     return handle;
 }
 
-void App::initialize() {
+bool App::initialize() {
     policy_ = store_.privacy();
     privacy_.configure(policy_);
     dpi_ = static_cast<int>(GetDpiForWindow(window_));
     const auto instance = GetModuleHandleW(nullptr);
     icon_ = LoadIconW(instance, MAKEINTRESOURCEW(101));
+    // One native clipping parent floats above the list and search controls.
+    railHost_ = child(WS_EX_CONTROLPARENT | WS_EX_COMPOSITED, railClass, L"", WS_CLIPCHILDREN, railHostId);
+    if (!railHost_) return false;
     search_ = child(0, L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, searchId);
     SendMessageW(search_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"搜索剪贴板"));
     SendMessageW(search_, EM_SETLIMITTEXT, 256, 0);
     ui::accessibleName(search_, L"搜索剪贴板");
-    history_ = child(0, L"BUTTON", L"历史", WS_TABSTOP | BS_OWNERDRAW, historyId);
-    favorites_ = child(0, L"BUTTON", L"收藏", WS_TABSTOP | BS_OWNERDRAW, favoritesId);
+    history_ = child(0, L"BUTTON", L"历史", WS_TABSTOP | BS_OWNERDRAW, historyId, railHost_);
+    favorites_ = child(0, L"BUTTON", L"收藏", WS_TABSTOP | BS_OWNERDRAW, favoritesId, railHost_);
     filters_ = child(0, L"BUTTON", L"筛选与排序", WS_TABSTOP | BS_OWNERDRAW, filtersId);
     more_ = child(0, L"BUTTON", L"更多", WS_TABSTOP | BS_OWNERDRAW, moreId);
     filterSummary_ = child(0, L"BUTTON", L"清除筛选", WS_TABSTOP | BS_OWNERDRAW, filterSummaryId);
-    options_ = child(0, L"BUTTON", L"快捷键设置", WS_TABSTOP | BS_OWNERDRAW, optionsId);
+    options_ = child(0, L"BUTTON", L"快捷键设置", WS_TABSTOP | BS_OWNERDRAW, optionsId, railHost_);
     findButton_ = child(0, L"BUTTON", L"查找 (Ctrl+F)", WS_TABSTOP | BS_OWNERDRAW, searchMenuId);
     clearSearch_ = child(0, L"BUTTON", L"退出查找 (Esc)", WS_TABSTOP | BS_OWNERDRAW, closeSearchId);
     addNote_ = child(0, L"BUTTON", L"新建 Markdown (Ctrl+M)", WS_TABSTOP | BS_OWNERDRAW, newMarkdownId);
-    addGroup_ = child(0, L"BUTTON", L"新建分组", WS_TABSTOP | BS_OWNERDRAW, addGroupId);
+    addGroup_ = child(0, L"BUTTON", L"新建分组", WS_TABSTOP | BS_OWNERDRAW, addGroupId, railHost_);
     tree_.window = child(0, WC_TREEVIEWW, L"收藏分组", WS_TABSTOP | TVS_HASBUTTONS | TVS_LINESATROOT |
-        TVS_FULLROWSELECT | TVS_SHOWSELALWAYS | TVS_NOHSCROLL | TVS_NOTOOLTIPS, groupTreeId);
+        TVS_FULLROWSELECT | TVS_SHOWSELALWAYS | TVS_NOHSCROLL | TVS_NOTOOLTIPS, groupTreeId, railHost_);
     TreeView_SetBkColor(tree_.window, bayRail);
     TreeView_SetExtendedStyle(tree_.window, TVS_EX_DOUBLEBUFFER, TVS_EX_DOUBLEBUFFER);
     for (size_t i = 0; i < typeButtons_.size(); ++i)
         typeButtons_[i] = child(0, L"BUTTON", i ? kinds[i-1].name : L"全部类型",
-            WS_TABSTOP | BS_OWNERDRAW, typeFilterId + static_cast<int>(i));
+            WS_TABSTOP | BS_OWNERDRAW, typeFilterId + static_cast<int>(i), railHost_);
     list_ = child(0, L"LISTBOX", L"", WS_TABSTOP | LBS_NOTIFY | LBS_OWNERDRAWFIXED |
         LBS_HASSTRINGS | LBS_EXTENDEDSEL | LBS_NOINTEGRALHEIGHT, listId);
     SetWindowSubclass(list_, historyProc, listId, reinterpret_cast<DWORD_PTR>(this));
@@ -667,6 +695,7 @@ void App::initialize() {
     layout();
     rebuildCollections();
     rebuildList();
+    return true;
 }
 
 // Keep desktop integration separate from constructing the native controls.
@@ -799,7 +828,117 @@ void App::fonts() {
     TreeView_SetItemHeight(tree_.window, u(40));
 }
 
-void App::layout(bool railOnly) {
+LRESULT CALLBACK App::railProc(HWND rail, UINT message, WPARAM wParam, LPARAM lParam) {
+    const HWND owner = GetParent(rail);
+    auto* app = reinterpret_cast<App*>(GetWindowLongPtrW(owner, GWLP_USERDATA));
+    if (!app) return DefWindowProcW(rail, message, wParam, lParam);
+    switch (message) {
+    case WM_DRAWITEM:
+    case WM_COMMAND:
+    case WM_NOTIFY:
+    case WM_CONTEXTMENU:
+    case WM_NCHITTEST:
+    case WM_NCLBUTTONDOWN:
+    case WM_NCLBUTTONDBLCLK:
+    case WM_NCRBUTTONUP:
+        // Route frame gestures to the owner. HTTRANSPARENT would expose the search edit below.
+        return SendMessageW(owner, message, wParam, lParam);
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PRINTCLIENT:
+        if (wParam) app->drawRail(reinterpret_cast<HDC>(wParam));
+        return 0;
+    case WM_PAINT: {
+        PAINTSTRUCT paint{};
+        auto dc = BeginPaint(rail, &paint);
+        app->drawRail(dc);
+        EndPaint(rail, &paint);
+        return 0;
+    }
+    }
+    return DefWindowProcW(rail, message, wParam, lParam);
+}
+
+void App::layoutRail() {
+    const int h = sidebar_.bottom;
+    const bool compact = h < u(565);
+    const bool details = railOpen_ || railMotion_.running();
+    const int width = details ? fullRailWidth_ : u(compactRailWidth);
+    const int pad = u(8), navTop = u(compact ? 60 : 78), navHeight = u(42);
+    const int groupPad = u(fullRailWidth_ < u(175) ? 8 : 13);
+    groupTop_ = navTop + 2 * navHeight + u(compact ? 14 : 24);
+    footerTop_ = h - u(compact ? 51 : 60);
+    const int treeTop = groupTop_ + u(47);
+    const int typeHeight = u(compact ? 34 : 39);
+    // Children keep their final widths during the slide, so labels never wrap mid-animation.
+    const auto place = [](HWND child, int x, int y, int w, int h, bool visible = true) {
+        MoveWindow(child, x, y, w, (std::max)(1, h), FALSE);
+        if (visible != ((GetWindowLongW(child, GWL_STYLE) & WS_VISIBLE) != 0))
+            ShowWindow(child, visible ? SW_SHOWNA : SW_HIDE);
+    };
+    place(history_, pad, navTop, width - 2 * pad, navHeight);
+    place(favorites_, pad, navTop + navHeight + u(4), width - 2 * pad, navHeight);
+    place(options_, pad, footerTop_ + u(8), width - 2 * pad, u(35));
+    place(addGroup_, fullRailWidth_ - groupPad - u(32), groupTop_ + u(8), u(32), u(32), details && favoritesOnly_);
+    place(tree_.window, groupPad, treeTop, fullRailWidth_ - 2 * groupPad,
+          footerTop_ - treeTop - u(5), details && favoritesOnly_);
+    for (size_t i = 0; i < typeButtons_.size(); ++i) {
+        const int y = treeTop + static_cast<int>(i) * typeHeight;
+        place(typeButtons_[i], groupPad, y, fullRailWidth_ - 2 * groupPad, typeHeight - u(2),
+              details && !favoritesOnly_ && y + typeHeight <= footerTop_);
+    }
+    positionRail();
+}
+
+void App::advanceRail(RailMotion::Time now) {
+    if (!railMotion_.running()) return;
+    railMotion_.advance(now);
+    if (railMotion_.running()) positionRail();
+    else {
+        railFrames_.stop();
+        layoutRail();
+    }
+}
+
+void App::positionRail() {
+    const int compact = u(compactRailWidth);
+    const int width = compact + static_cast<int>(std::lround((fullRailWidth_ - compact) * railMotion_.position()));
+    const bool visible = (GetWindowLongW(railHost_, GWL_STYLE) & WS_VISIBLE) != 0;
+    const bool show = !expanded_;
+    if (width != rail_.right || sidebar_.bottom != rail_.bottom || visible != show) {
+        rail_ = {0, 0, width, sidebar_.bottom};
+        const UINT visibility = visible == show ? 0 : (show ? SWP_SHOWWINDOW : SWP_HIDEWINDOW);
+        SetWindowPos(railHost_, HWND_TOP, 0, 0, width, rail_.bottom, SWP_NOACTIVATE | visibility);
+    }
+    RedrawWindow(railHost_, nullptr, nullptr, RDW_INVALIDATE | RDW_NOERASE | RDW_ALLCHILDREN);
+}
+
+COLORREF App::railTint(COLORREF tone, COLORREF base) const {
+    if (!railMotion_.running()) return tone;
+    const double opacity = std::clamp((railMotion_.position() - 0.08) / 0.84, 0.0, 1.0);
+    const auto blend = [opacity](int src, int dest) { return std::lround(dest + (src - dest) * opacity); };
+    return RGB(blend(GetRValue(tone), GetRValue(base)), blend(GetGValue(tone), GetGValue(base)),
+               blend(GetBValue(tone), GetBValue(base)));
+}
+
+void App::drawRail(HDC dc) {
+    const bool compact = rail_.bottom < u(565);
+    const int stroke = (std::max)(1, u(1));
+    fill(dc, rail_, bayRail);
+    fill(dc, RECT{rail_.right - stroke, 0, rail_.right, rail_.bottom}, bayEdge);
+    const int brandY = u(compact ? 30 : 39);
+    DrawIconEx(dc, u(18), brandY - u(15), icon_, u(30), u(30), 0, nullptr, DI_NORMAL);
+    if (!railOpen_ && !railMotion_.running()) return;
+    drawText(dc, fullRailWidth_ < u(190) ? strong_ : wordmark_, railTint(ink), L"CopiPop",
+             RECT{u(56), 0, fullRailWidth_ - u(8), 2 * brandY});
+    const int x = u(fullRailWidth_ < u(175) ? 9 : 14);
+    for (const int top : {footerTop_, groupTop_})
+        fill(dc, RECT{x, top, fullRailWidth_ - x, top + stroke}, railTint(bayRule));
+    drawText(dc, small_, railTint(muted), favoritesOnly_ ? L"收藏分组" : L"按类型筛选",
+             RECT{x + u(12), groupTop_, fullRailWidth_ - u(44), groupTop_ + u(47)});
+}
+
+void App::layout() {
     RECT bounds{};
     GetClientRect(window_, &bounds);
     const int w = bounds.right, h = bounds.bottom;
@@ -808,18 +947,11 @@ void App::layout(bool railOnly) {
         ui::accessibleName(favorites_, favoritesOnly_ ? L"收藏，当前视图" : L"收藏");
     }
     favoriteLayout_ = favoritesOnly_;
-    const bool groupPane = favoritesOnly_ && railOpen_ && !expanded_;
     const bool compact = h < u(565);
-    const int fullRail = std::clamp(MulDiv(w, 205, 1142), u(150), u(245));
-    const int railWidth = railOpen_ ? fullRail : u(66);
+    fullRailWidth_ = std::clamp(MulDiv(w, 205, 1142), u(150), u(245));
     const int listWidth = std::clamp(MulDiv(w, 318, 1142), u(224), u(448));
-    // The list absorbs changes in navigation width. Keep the preview and its actions still.
-    const int split = expanded_ ? 0 : fullRail + listWidth;
-    const int navPad = railWidth < u(175) ? u(8) : u(13);
-    const int navTop = u(compact ? 60 : 78);
-    const int navHeight = u(42);
-    groupTop_ = navTop + 2 * navHeight + u(compact ? 14 : 24);
-    footerTop_ = h - u(compact ? 51 : 60);
+    // Only the compact strip occupies layout space. Hover never resizes another column.
+    const int split = expanded_ ? 0 : fullRailWidth_ + listWidth;
     const auto move = [](HWND control, int x, int y, int width, int height) {
         MoveWindow(control, x, y, (std::max)(1, width), (std::max)(1, height), TRUE);
     };
@@ -827,32 +959,14 @@ void App::layout(bool railOnly) {
         if (visible != ((GetWindowLongW(control, GWL_STYLE) & WS_VISIBLE) != 0))
             ShowWindow(control, visible ? SW_SHOWNA : SW_HIDE);
     };
-    rail_ = RECT{0, 0, railWidth, h};
     sidebar_ = RECT{0, 0, split, h};
+    layoutRail();
     const int listPad = u(9);
     const int header = u(compact ? 55 : 63);
-    listBox_ = RECT{railWidth + listPad, header, split - listPad, h - u(8)};
+    listBox_ = RECT{u(compactRailWidth) + listPad, header, split - listPad, h - u(8)};
     const int barCenter = header / 2;
     searchBox_ = RECT{listBox_.left, barCenter - u(18), listBox_.right, barCenter + u(18)};
     const bool showFilters = !expanded_ && !searching_ && listBox_.right - listBox_.left >= u(253);
-    const int navWidth = railWidth - 2 * navPad;
-    move(history_, navPad, navTop, navWidth, navHeight);
-    move(favorites_, navPad, navTop + navHeight + u(4), navWidth, navHeight);
-    move(options_, navPad, footerTop_ + u(8), navWidth, u(35));
-    move(addGroup_, railWidth - navPad - u(32), groupTop_ + u(8), u(32), u(32));
-    const int treeTop = groupTop_ + u(47);
-    move(tree_.window, navPad, treeTop, navWidth, footerTop_ - treeTop - u(5));
-    show(history_, !expanded_);
-    show(favorites_, !expanded_);
-    show(options_, !expanded_);
-    show(addGroup_, groupPane);
-    show(tree_.window, groupPane);
-    const int typeHeight = u(compact ? 34 : 39);
-    for (size_t i = 0; i < typeButtons_.size(); ++i) {
-        const int y = treeTop + static_cast<int>(i)*typeHeight;
-        move(typeButtons_[i], navPad, y, navWidth, typeHeight - u(2));
-        show(typeButtons_[i], !expanded_ && !favoritesOnly_ && railOpen_ && y + typeHeight <= footerTop_);
-    }
     move(filters_, listBox_.right - u(104), barCenter - u(16), u(32), u(32));
     show(filters_, showFilters);
     move(findButton_, listBox_.right - u(70), barCenter - u(16), u(32), u(32));
@@ -873,11 +987,6 @@ void App::layout(bool railOnly) {
     if (favoritesOnly_ && !searching_) listBox_.top += u(26);
     move(list_, listBox_.left, listBox_.top, listBox_.right - listBox_.left, listBox_.bottom - listBox_.top);
     show(list_, !expanded_ && !visible_.empty());
-
-    if (railOnly) {
-        InvalidateRect(window_, &sidebar_, FALSE);
-        return;
-    }
 
     // Keep the document and its commands together. Compact widths trade button labels for icons.
     previewBox_ = RECT{split, 0, w, h};
@@ -952,7 +1061,7 @@ void App::trackRail(const MSG& message) {
         if (inside) {
             railKeyboard_ = false;
             // Buttons track leave themselves. Include the draggable header and tree scrollbar.
-            if (message.hwnd == window_ || message.hwnd == tree_.window) {
+            if (message.hwnd == window_ || message.hwnd == railHost_ || message.hwnd == tree_.window) {
                 TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, message.hwnd};
                 if (message.message == WM_NCMOUSEMOVE) track.dwFlags |= TME_NONCLIENT;
                 TrackMouseEvent(&track);
@@ -984,17 +1093,25 @@ void App::cancelRailTimer() {
 void App::scheduleRail(bool inside) {
     // Start once per boundary crossing. Moving between children must not restart the delay.
     if (inside == railOpen_ || expanded_ || groupDrag_ || railKeyboard_) cancelRailTimer();
-    else if (!railPending_) railPending_ = SetTimer(window_, railTimer, inside ? 120 : 200, nullptr) != 0;
+    else if (!railPending_) {
+        const UINT delay = railMotion_.running() ? 45 : (inside ? 95 : 165);
+        railPending_ = SetTimer(window_, railTimer, delay, nullptr) != 0;
+    }
 }
 
-void App::setRailOpen(bool open) {
+void App::setRailOpen(bool open, bool animate) {
     cancelRailTimer();
     railKeyboard_ = false;
-    if (open == railOpen_ || (open && expanded_)) return;
+    if ((open == railOpen_ && (!railMotion_.running() || animate)) || (open && expanded_)) return;
     if (!open && railControl(GetFocus()) && GetActiveWindow() == window_) focusList();
     railOpen_ = open;
+    BOOL effects = TRUE;
+    if (animate) SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &effects, 0);
+    railMotion_.start(open, animate && effects);
+    if (railMotion_.running()) railFrames_.start(window_);
+    else railFrames_.stop();
     if (IsIconic(window_)) return; // WM_SIZE lays out the compact rail on restore.
-    layout(true);
+    layoutRail();
     if (open) refreshTree();
 }
 
@@ -1023,24 +1140,8 @@ void App::draw(HDC dc) {
         drawText(dc, small_, brand::danger, policy_.recording ? L"记录已暂停" : L"记录已关闭",
                  RECT{left,0,right-u(135),u(32)});
     if (!expanded_) {
-        fill(dc, rail_, bayRail);
-        for (const int x : {rail_.right, sidebar_.right}) fill(dc, RECT{x-stroke,0,x,h}, bayEdge);
+        fill(dc, RECT{sidebar_.right-stroke,0,sidebar_.right,h}, bayEdge);
         const int cy = (searchBox_.top + searchBox_.bottom) / 2;
-        const int brandY = u(compact ? 30 : 39);
-        const bool tightBrand = railOpen_ && rail_.right < u(190);
-        const int logoSize = u(tightBrand ? 26 : 30);
-        const int logoX = railOpen_ ? u(tightBrand ? 10 : 23) : (rail_.right - logoSize) / 2;
-        DrawIconEx(dc, logoX, brandY - logoSize/2, icon_, logoSize, logoSize, 0, nullptr, DI_NORMAL);
-        if (railOpen_) {
-            const int brandEnd = rail_.right - u(8);
-            drawText(dc, tightBrand ? strong_ : wordmark_, ink, L"CopiPop",
-                     RECT{logoX + logoSize + u(tightBrand ? 5 : 8), 0, brandEnd, 2*brandY});
-            const int x = u(rail_.right < u(175) ? 9 : 14);
-            fill(dc, RECT{x,footerTop_,rail_.right-x,footerTop_+stroke}, bayRule);
-            fill(dc, RECT{x,groupTop_,rail_.right-x,groupTop_+stroke}, bayRule);
-            drawText(dc, small_, muted, favoritesOnly_ ? L"收藏分组" : L"按类型筛选",
-                     RECT{x+u(12),groupTop_,rail_.right-u(44),groupTop_+u(47)});
-        }
         if (searching_) {
             rounded(dc, searchBox_, u(16), panel, GetFocus() == search_ ? accent : line);
             drawText(dc, glyph_, muted, L"\uE721", RECT{searchBox_.left,searchBox_.top,
@@ -1193,20 +1294,26 @@ bool App::drawItem(const DRAWITEMSTRUCT& item) {
         const int mid = (r.left + r.right) / 2;
         if (id == historyId || id == favoritesId) {
             const auto color = pressed ? selectedInk : active ? bayNavigation : hover ? tabTrack : bayRail;
+            RECT surface = r;
+            if (railMotion_.running()) {
+                fill(dc, r, bayRail);
+                surface.right = rail_.right - 2 * u(8);
+            }
             if (focused || color != bayRail)
-                drawNavigationSurface(dc, r, dpi_, color, focused ? (active ? panel : accent) : CLR_INVALID);
-            else fill(dc, r, bayRail);
+                drawNavigationSurface(dc, surface, dpi_, color, focused ? (active ? panel : accent) : CLR_INVALID);
+            else fill(dc, surface, bayRail);
             const COLORREF tone = active || pressed ? panel : ink;
-            const auto text = id == historyId ? L"历史" : L"收藏";
             const auto icon = id == historyId ? L"\uE81C" : active ? L"\uE735" : L"\uE734";
-            if (!railOpen_) {
-                drawText(dc, tileFont_, tone, icon, r, centered);
-            } else {
-                drawText(dc, glyph_, tone, icon, RECT{u(13),0,u(35),r.bottom}, centered);
-                drawText(dc, active ? strong_ : rowFont_, tone, text, RECT{u(45),0,r.right-u(42),r.bottom});
+            drawText(dc, tileFont_, tone, icon, RECT{0,0,u(compactRailWidth) - 2*u(8),r.bottom}, centered);
+            if (railOpen_ || railMotion_.running()) {
+                const int saved = SaveDC(dc);
+                if (saved) IntersectClipRect(dc, 0, 0, surface.right - u(6), r.bottom);
+                const auto text = id == historyId ? L"历史" : L"收藏";
+                drawText(dc, active ? strong_ : rowFont_, railTint(tone, color), text, RECT{u(45),0,r.right-u(42),r.bottom});
                 const auto count = id == historyId ? store_.items().size() + temporary_.size() : pinnedCount_;
-                drawText(dc, small_, active || pressed ? panel : muted, std::to_wstring(count),
+                drawText(dc, small_, railTint(active || pressed ? panel : muted, color), std::to_wstring(count),
                     RECT{r.right-u(50),0,r.right-u(13),r.bottom}, DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+                if (saved) RestoreDC(dc, saved);
             }
             return true; // The focus ring is composited with the navigation surface.
         } else if (id >= typeFilterId && id < typeFilterId + typeButtons_.size()) {
@@ -1214,27 +1321,29 @@ bool App::drawItem(const DRAWITEMSTRUCT& item) {
             const bool chosen = typeFilter_ == index;
             fill(dc, r, bayRail);
             if (chosen || hover || pressed) {
-                const auto tint = chosen ? bayGroup : tabTrack;
+                const auto tint = railTint(chosen ? bayGroup : tabTrack);
                 rounded(dc, r, u(16), tint, tint);
             }
-            const auto tone = chosen ? selectedInk : muted;
+            const auto tone = railTint(chosen ? selectedInk : muted);
             const auto symbol = index ? badgeFor(kinds[index-1].kind).glyph : L"\uE8A9";
             drawText(dc, glyph_, tone, symbol, RECT{u(12),0,u(33),r.bottom}, centered);
-            drawText(dc, chosen ? strong_ : font_, chosen ? selectedInk : ink,
+            drawText(dc, chosen ? strong_ : font_, railTint(chosen ? selectedInk : ink),
                 index ? kinds[index-1].name : L"全部类型", RECT{u(40),0,r.right-u(36),r.bottom});
             drawText(dc, small_, tone, std::to_wstring(typeCounts_[index]),
                 RECT{r.right-u(40),0,r.right-u(11),r.bottom}, DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
         } else if (id == addGroupId || id == optionsId) {
             fill(dc, r, bayRail);
+            if (id == optionsId && railMotion_.running()) r.right = rail_.right - 2 * u(8);
             if (hover || pressed) rounded(dc, r, u(14), tabTrack, tabTrack);
             const auto tone = hover || pressed ? accent : muted;
             const int cy = r.bottom/2;
             if (id == addGroupId) {
-                drawFolder(dc, mid-u(2), cy-u(2), tone, true);
+                drawFolder(dc, mid-u(2), cy-u(2), railTint(tone), true);
             } else {
-                const int cx = railOpen_ ? u(22) : mid;
+                const int cx = (u(compactRailWidth) - 2 * u(8)) / 2;
                 drawText(dc, glyph_, tone, L"\uE713", RECT{cx-u(11),0,cx+u(11),r.bottom}, centered);
-                if (railOpen_) drawText(dc, font_, tone, L"快捷键设置", RECT{u(42),0,r.right,r.bottom});
+                if (railOpen_ || railMotion_.running())
+                    drawText(dc, font_, railTint(tone), L"快捷键设置", RECT{u(42),0,item.rcItem.right,r.bottom});
             }
         } else if (id == filterSummaryId) {
             fill(dc, r, panel);
@@ -1780,9 +1889,12 @@ LRESULT App::treeNotify(const NMHDR& header) {
         HDC dc = paint.hdc;
         const bool active = TreeView_GetSelection(tree_.window) == node;
         const bool drop = TreeView_GetDropHilight(tree_.window) == node;
-        const auto tone = drop ? panel : active ? selectedInk : ink;
+        const auto tone = railTint(drop ? panel : active ? selectedInk : ink);
         fill(dc, area, bayRail);
-        if (active || drop) rounded(dc, area, u(17), drop ? accent : bayGroup, drop ? accent : bayGroup);
+        if (active || drop) {
+            const auto tint = railTint(drop ? accent : bayGroup);
+            rounded(dc, area, u(17), tint, tint);
+        }
         if (active && !drop && GetFocus() == tree_.window)
             ui::focusRing(dc, area, u(1), u(12), accent);
         const int indent = TreeView_GetIndent(tree_.window);
@@ -1796,9 +1908,9 @@ LRESULT App::treeNotify(const NMHDR& header) {
         const bool compact = nested || area.right - x < u(122);
         if (nested && !TreeView_GetChild(tree_.window, node) && !active && !drop) {
             const int guide = x - indent + u(4);
-            fill(dc, RECT{guide,label.top,guide+(std::max)(1,u(1)),label.bottom}, RGB(213,225,245));
+            fill(dc, RECT{guide,label.top,guide+(std::max)(1,u(1)),label.bottom}, railTint(RGB(213,225,245)));
         } else if (!compact) {
-            const auto iconColor = drop ? panel : active ? selectedInk : muted;
+            const auto iconColor = railTint(drop ? panel : active ? selectedInk : muted);
             if (row->key.empty() || row->key == GroupTree::rootOnly)
                 drawText(dc, glyph_, iconColor, row->key.empty() ? L"\uE734" : L"\uE8FD",
                          RECT{x,area.top,x+u(19),area.bottom}, centered);
@@ -1809,7 +1921,7 @@ LRESULT App::treeNotify(const NMHDR& header) {
         const int countWidth = u(row->count >= 1000 ? 42 : row->count >= 100 ? 34 : 26);
         drawText(dc, active ? strong_ : font_, tone, row->label,
                  RECT{x+u(compact ? 2 : 23), area.top, area.right-countWidth-u(3), area.bottom});
-        drawText(dc, small_, drop ? panel : active ? selectedInk : muted, std::to_wstring(row->count),
+        drawText(dc, small_, railTint(drop ? panel : active ? selectedInk : muted), std::to_wstring(row->count),
                  RECT{area.right-countWidth, area.top, area.right-u(5), area.bottom},
                  DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
         return CDRF_SKIPDEFAULT;
@@ -1887,8 +1999,8 @@ void App::trackGroupDrag(POINT point, bool release) {
         }
         return;
     }
-    if (!railOpen_) {
-        // A drop must target a visible row. Crossing the compact rail exposes the tree immediately.
+    if (!railOpen_ || railMotion_.running()) {
+        // Never accept a drop on a still-covered row. Entering the rail fixes the target in place.
         if (release) { endGroupDrag(); return; }
         if (!PtInRect(&rail_, point)) {
             SetCursor(LoadCursorW(nullptr, IDC_NO));
@@ -3642,6 +3754,18 @@ void App::hideAndReturnFocus() {
     if (previous_.valid(window_)) activatePasteTarget(previous_.window);
 }
 
+bool App::pollRailMessage(MSG& message) {
+    if (railFrames_.wait()) advanceRail();
+    return PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE) != FALSE;
+}
+
+int App::nextMessage(MSG& message) {
+    while (railMotion_.running()) {
+        if (pollRailMessage(message)) return message.message == WM_QUIT ? 0 : 1;
+    }
+    return GetMessageW(&message, nullptr, 0, 0);
+}
+
 bool App::handleInput(const MSG& message) {
     if (busy_ || !IsWindowVisible(window_)) return false;
     trackRail(message);
@@ -3780,6 +3904,8 @@ LRESULT App::process(UINT message, WPARAM wParam, LPARAM lParam) {
             return HTTOP;
         }
         if (!PtInRect(&bounds, pt)) break;
+        if (!expanded_ && PtInRect(&rail_, pt))
+            return pt.y < u(bounds.bottom < u(565) ? 60 : 78) ? HTCAPTION : HTCLIENT;
         if (searching_ && !expanded_ && PtInRect(&searchBox_, pt)) return HTCLIENT;
         if (pt.y < u(32) || (!expanded_ && pt.x < sidebar_.right && pt.y < listBox_.top)) {
             if (ChildWindowFromPointEx(window_, pt, CWP_SKIPINVISIBLE) == window_) return HTCAPTION;
@@ -3789,7 +3915,7 @@ LRESULT App::process(UINT message, WPARAM wParam, LPARAM lParam) {
     case WM_NCACTIVATE:
         return DefWindowProcW(window_, WM_NCACTIVATE, wParam, -1);
     case WM_CREATE:
-        initialize();
+        if (!initialize()) return -1;
         SetWindowPos(window_, nullptr, 0, 0, 0, 0,
             SWP_NOZORDER | SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_FRAMECHANGED);
         return 0;
@@ -3914,7 +4040,7 @@ LRESULT App::process(UINT message, WPARAM wParam, LPARAM lParam) {
                 return 0;
             }
             if (GetCapture()) return 0; // Wait until a scrollbar or button press is released.
-            setRailOpen(pointerOnRail());
+            setRailOpen(pointerOnRail(), true);
             return 0;
         }
         if (wParam == dragTimer && groupDrag_) {
@@ -4013,9 +4139,16 @@ LRESULT App::process(UINT message, WPARAM wParam, LPARAM lParam) {
             actions(nullptr, false, true);
         }
         return 0;
-    case WM_EXITMENULOOP:
+    case WM_ENTERSIZEMOVE:
+    case WM_ENTERMENULOOP:
     case WM_ENABLE:
-        if (railOpen_ && (message == WM_EXITMENULOOP || wParam)) scheduleRail(pointerOnRail());
+        // Nested native loops take over the message pump. Do not leave a partial overlay.
+        if (message == WM_ENABLE && wParam) {
+            if (railOpen_) scheduleRail(pointerOnRail());
+        } else if (railMotion_.running()) setRailOpen(railOpen_);
+        break;
+    case WM_EXITMENULOOP:
+        if (railOpen_) scheduleRail(pointerOnRail());
         break;
     case WM_ACTIVATE:
         if (LOWORD(wParam) == WA_INACTIVE) {
@@ -4104,6 +4237,7 @@ LRESULT App::process(UINT message, WPARAM wParam, LPARAM lParam) {
     case WM_DESTROY:
         closing_ = true;
         cancelRailTimer();
+        railFrames_.stop();
         KillTimer(window_, captureTimer);
         if (monitor_.window()) monitor_.stop();
         else if (listen_) RemoveClipboardFormatListener(window_);
@@ -4192,7 +4326,7 @@ int WINAPI wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE, _In_ PWSTR, _In
     MSG message{};
     bool initialized = false;
     int result;
-    while ((result = GetMessageW(&message, nullptr, 0, 0)) > 0) {
+    while ((result = app.nextMessage(message)) > 0) {
         if (!initialized) {
             initialized = true;
             confirmUpdateStartup();
