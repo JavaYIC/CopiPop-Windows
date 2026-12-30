@@ -82,9 +82,10 @@ constexpr int newMarkdownId = 219, editMarkdownId = 220;
 constexpr UINT_PTR feedbackTimer = 5, resultTimer = 8;
 constexpr UINT_PTR notesTimer = 6;
 constexpr UINT_PTR dragTimer = 7;
+constexpr UINT_PTR railTimer = 9;
 constexpr int openNotesId = 270, changeNotesId = 271, locateNoteId = 272, syncNotesId = 273;
 constexpr int createGroupId = 274, renameGroupId = 275, deleteGroupId = 276;
-constexpr int groupTreeId = 277, toggleGroupsId = 278, childGroupId = 279, addGroupId = 280;
+constexpr int groupTreeId = 277, childGroupId = 279, addGroupId = 280;
 constexpr int queueHotkey = 2, pasteSlotHotkey = 10, saveSlotHotkey = 30;
 constexpr OpenHotkey backKey{MOD_CONTROL | MOD_ALT | MOD_SHIFT, 'B'};
 constexpr int retryQueueId = 291, backQueueId = 292, skipQueueId = 293, clearQueueId = 294;
@@ -254,44 +255,6 @@ void drawNavigationSurface(HDC dc, const RECT& bounds, int dpi, COLORREF face, C
     blitPixels(dc, bounds.left, bounds.top, width, height, pixels.data());
 }
 
-// The two-tone sidebar mark uses a 24-unit canvas. Sample the fractional
-// corners before blitting so the narrow, collapsed pane stays crisp at 125%.
-void drawSidebarMark(HDC dc, int cx, int cy, int size, bool folded, COLORREF surface) {
-    constexpr auto border = RGB(80,113,156), pane = RGB(83,136,217);
-    const auto inside = [](float x, float y, float l, float t, float r, float b, float radius) {
-        const float dx = std::max({0.f, l + radius - x, x - (r - radius)});
-        const float dy = std::max({0.f, t + radius - y, y - (b - radius)});
-        return dx*dx + dy*dy <= radius*radius;
-    };
-    const auto colorAt = [&](float x, float y) {
-        if (!inside(x,y, 2.f,3.2f,22.f,20.8f,4.5f)) return surface;
-        if (!inside(x,y, 3.6f,4.8f,20.4f,19.2f,2.9f)) return border;
-        return inside(x,y, 5.3f,6.5f,folded ? 7.7f : 11.1f,17.5f,folded ? 1.2f : 1.25f)
-            ? pane : panel;
-    };
-
-    constexpr int samples = 4, count = samples * samples;
-    const float step = 24.f / static_cast<float>(size * samples);
-    std::vector<RGBQUAD> pixels(static_cast<size_t>(size) * size);
-    for (int y = 0; y < size; ++y) {
-        for (int x = 0; x < size; ++x) {
-            int red = 0, green = 0, blue = 0;
-            for (int j = 0; j < samples; ++j) {
-                for (int i = 0; i < samples; ++i) {
-                    const auto color = colorAt((static_cast<float>(x*samples + i) + .5f)*step,
-                                               (static_cast<float>(y*samples + j) + .5f)*step);
-                    red += GetRValue(color);
-                    green += GetGValue(color);
-                    blue += GetBValue(color);
-                }
-            }
-            const auto mean = [](int n) { return static_cast<BYTE>((n + count/2) / count); };
-            pixels[y * size + x] = {mean(blue), mean(green), mean(red), 0};
-        }
-    }
-    blitPixels(dc, cx - size / 2, cy - size / 2, size, size, pixels.data());
-}
-
 constexpr UINT centered = DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX;
 
 
@@ -327,6 +290,7 @@ struct HistoryRow {
 
 struct HistoryViewport {
     int rowOffset = 0;
+    int height = 0;
     int wheelRemainder = 0;
     HDC buffer = nullptr;
     HBITMAP bitmap = nullptr;
@@ -359,7 +323,14 @@ private:
     HWND child(DWORD ex, const wchar_t* cls, const wchar_t* title, DWORD style, int id = 0);
     void initialize();
     void fonts();
-    void layout();
+    void layout(bool railOnly = false);
+    bool overRail(POINT screen) const;
+    bool pointerOnRail() const;
+    void trackRail(const MSG& message);
+    void cancelRailTimer();
+    void scheduleRail(bool inside);
+    void setRailOpen(bool open);
+    bool railControl(HWND control) const;
     void draw(HDC dc);
     void drawFolder(HDC dc, int x, int y, COLORREF color, bool add = false) const;
     void setExpanded(bool expanded);
@@ -509,7 +480,7 @@ private:
     bool compactActions_ = false;
     size_t pinnedCount_ = 0;
     uint64_t lastUnpinned_ = 0;
-    bool searching_ = false, slim_ = false;
+    bool searching_ = false;
     RECT scrollThumb_{};
     int thumbGrab_ = -1;
     int dpi_ = 96;
@@ -517,8 +488,9 @@ private:
     bool expanded_ = false, favoritesOnly_ = false;
     std::optional<FavoriteView> lastFavorites_;
     GroupTree tree_;
-    HWND toggleGroups_ = nullptr, addGroup_ = nullptr;
-    bool folded_ = false, rootOnly_ = false, favoriteLayout_ = true;
+    HWND addGroup_ = nullptr;
+    bool railOpen_ = false, railPending_ = false, railKeyboard_ = false;
+    bool rootOnly_ = false, favoriteLayout_ = true;
     struct GroupDrag {
         POINT start{};
         std::vector<uint64_t> clips;
@@ -647,7 +619,6 @@ void App::initialize() {
     findButton_ = child(0, L"BUTTON", L"查找 (Ctrl+F)", WS_TABSTOP | BS_OWNERDRAW, searchMenuId);
     clearSearch_ = child(0, L"BUTTON", L"退出查找 (Esc)", WS_TABSTOP | BS_OWNERDRAW, closeSearchId);
     addNote_ = child(0, L"BUTTON", L"新建 Markdown (Ctrl+M)", WS_TABSTOP | BS_OWNERDRAW, newMarkdownId);
-    toggleGroups_ = child(0, L"BUTTON", L"收起分组", WS_TABSTOP | BS_OWNERDRAW, toggleGroupsId);
     addGroup_ = child(0, L"BUTTON", L"新建分组", WS_TABSTOP | BS_OWNERDRAW, addGroupId);
     tree_.window = child(0, WC_TREEVIEWW, L"收藏分组", WS_TABSTOP | TVS_HASBUTTONS | TVS_LINESATROOT |
         TVS_FULLROWSELECT | TVS_SHOWSELALWAYS | TVS_NOHSCROLL | TVS_NOTOOLTIPS, groupTreeId);
@@ -683,7 +654,7 @@ void App::initialize() {
     maximize_ = child(0, L"BUTTON", L"最大化", BS_OWNERDRAW, maximizeId);
     close_ = child(0, L"BUTTON", L"关闭", BS_OWNERDRAW, closeId);
     tips_ = ui::createTips(window_, u(350));
-    for (auto control : {more_, options_, feature_, filters_, findButton_, clearSearch_, addNote_, edit_, expand_, toggleGroups_,
+    for (auto control : {more_, options_, feature_, filters_, findButton_, clearSearch_, addNote_, edit_, expand_,
                          addGroup_, minimize_, maximize_, close_, pin_, paste_, filterSummary_, feedback_}) {
         ui::tip(tips_, control, controlText(control).c_str());
     }
@@ -828,7 +799,7 @@ void App::fonts() {
     TreeView_SetItemHeight(tree_.window, u(40));
 }
 
-void App::layout() {
+void App::layout(bool railOnly) {
     RECT bounds{};
     GetClientRect(window_, &bounds);
     const int w = bounds.right, h = bounds.bottom;
@@ -837,12 +808,13 @@ void App::layout() {
         ui::accessibleName(favorites_, favoritesOnly_ ? L"收藏，当前视图" : L"收藏");
     }
     favoriteLayout_ = favoritesOnly_;
-    slim_ = favoritesOnly_ ? folded_ : w < u(880);
-    const bool groupPane = favoritesOnly_ && !slim_ && !expanded_;
+    const bool groupPane = favoritesOnly_ && railOpen_ && !expanded_;
     const bool compact = h < u(565);
-    const int railWidth = slim_ ? u(66) : std::clamp(MulDiv(w, 205, 1142), u(150), u(245));
+    const int fullRail = std::clamp(MulDiv(w, 205, 1142), u(150), u(245));
+    const int railWidth = railOpen_ ? fullRail : u(66);
     const int listWidth = std::clamp(MulDiv(w, 318, 1142), u(224), u(448));
-    const int split = expanded_ ? 0 : railWidth + listWidth;
+    // The list absorbs changes in navigation width. Keep the preview and its actions still.
+    const int split = expanded_ ? 0 : fullRail + listWidth;
     const int navPad = railWidth < u(175) ? u(8) : u(13);
     const int navTop = u(compact ? 60 : 78);
     const int navHeight = u(42);
@@ -866,8 +838,6 @@ void App::layout() {
     const int navWidth = railWidth - 2 * navPad;
     move(history_, navPad, navTop, navWidth, navHeight);
     move(favorites_, navPad, navTop + navHeight + u(4), navWidth, navHeight);
-    move(toggleGroups_, slim_ ? (railWidth-u(32))/2 : railWidth-navPad-u(32),
-         slim_ ? groupTop_ : (std::max)(u(18), (navTop-u(32))/2), u(32), u(32));
     move(options_, navPad, footerTop_ + u(8), navWidth, u(35));
     move(addGroup_, railWidth - navPad - u(32), groupTop_ + u(8), u(32), u(32));
     const int treeTop = groupTop_ + u(47);
@@ -875,14 +845,13 @@ void App::layout() {
     show(history_, !expanded_);
     show(favorites_, !expanded_);
     show(options_, !expanded_);
-    show(toggleGroups_, !expanded_ && favoritesOnly_);
     show(addGroup_, groupPane);
     show(tree_.window, groupPane);
     const int typeHeight = u(compact ? 34 : 39);
     for (size_t i = 0; i < typeButtons_.size(); ++i) {
         const int y = treeTop + static_cast<int>(i)*typeHeight;
         move(typeButtons_[i], navPad, y, navWidth, typeHeight - u(2));
-        show(typeButtons_[i], !expanded_ && !favoritesOnly_ && !slim_ && y + typeHeight <= footerTop_);
+        show(typeButtons_[i], !expanded_ && !favoritesOnly_ && railOpen_ && y + typeHeight <= footerTop_);
     }
     move(filters_, listBox_.right - u(104), barCenter - u(16), u(32), u(32));
     show(filters_, showFilters);
@@ -904,6 +873,11 @@ void App::layout() {
     if (favoritesOnly_ && !searching_) listBox_.top += u(26);
     move(list_, listBox_.left, listBox_.top, listBox_.right - listBox_.left, listBox_.bottom - listBox_.top);
     show(list_, !expanded_ && !visible_.empty());
+
+    if (railOnly) {
+        InvalidateRect(window_, &sidebar_, FALSE);
+        return;
+    }
 
     // Keep the document and its commands together. Compact widths trade button labels for icons.
     previewBox_ = RECT{split, 0, w, h};
@@ -951,13 +925,86 @@ void App::layout() {
     InvalidateRect(window_, nullptr, FALSE);
 }
 
+bool App::overRail(POINT screen) const {
+    return !expanded_ && !IsIconic(window_) && ScreenToClient(window_, &screen) && PtInRect(&rail_, screen);
+}
+
+bool App::pointerOnRail() const {
+    POINT screen{};
+    if (!GetCursorPos(&screen) || !overRail(screen)) return false;
+    // A menu or another application's window may cover this part of the panel.
+    const HWND hit = WindowFromPoint(screen);
+    return hit == window_ || IsChild(window_, hit);
+}
+
+bool App::railControl(HWND control) const {
+    return control == tree_.window || control == addGroup_ ||
+           std::find(typeButtons_.begin(), typeButtons_.end(), control) != typeButtons_.end();
+}
+
+void App::trackRail(const MSG& message) {
+    if (expanded_ || groupDrag_) return;
+    switch (message.message) {
+    case WM_MOUSEMOVE:
+    case WM_NCMOUSEMOVE: {
+        if (message.hwnd != window_ && !IsChild(window_, message.hwnd)) return;
+        const bool inside = overRail(message.pt);
+        if (inside) {
+            railKeyboard_ = false;
+            // Buttons track leave themselves. Include the draggable header and tree scrollbar.
+            if (message.hwnd == window_ || message.hwnd == tree_.window) {
+                TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, message.hwnd};
+                if (message.message == WM_NCMOUSEMOVE) track.dwFlags |= TME_NONCLIENT;
+                TrackMouseEvent(&track);
+            }
+        }
+        scheduleRail(inside);
+        break;
+    }
+    case WM_MOUSELEAVE:
+    case WM_NCMOUSELEAVE:
+        if (message.hwnd == window_ || IsChild(window_, message.hwnd)) scheduleRail(pointerOnRail());
+        break;
+    case WM_LBUTTONDOWN:
+    case WM_RBUTTONDOWN:
+    case WM_KEYUP:
+        // A mouse click is dispatched before the clicked control receives focus.
+        if (railKeyboard_ && (message.message != WM_KEYUP || !railControl(GetFocus()))) {
+            railKeyboard_ = false;
+            scheduleRail(pointerOnRail());
+        }
+        break;
+    }
+}
+
+void App::cancelRailTimer() {
+    if (std::exchange(railPending_, false)) KillTimer(window_, railTimer);
+}
+
+void App::scheduleRail(bool inside) {
+    // Start once per boundary crossing. Moving between children must not restart the delay.
+    if (inside == railOpen_ || expanded_ || groupDrag_ || railKeyboard_) cancelRailTimer();
+    else if (!railPending_) railPending_ = SetTimer(window_, railTimer, inside ? 120 : 200, nullptr) != 0;
+}
+
+void App::setRailOpen(bool open) {
+    cancelRailTimer();
+    railKeyboard_ = false;
+    if (open == railOpen_ || (open && expanded_)) return;
+    if (!open && railControl(GetFocus()) && GetActiveWindow() == window_) focusList();
+    railOpen_ = open;
+    if (IsIconic(window_)) return; // WM_SIZE lays out the compact rail on restore.
+    layout(true);
+    if (open) refreshTree();
+}
+
 void App::setExpanded(bool expanded) {
     if (expanded == expanded_ || (expanded && !current())) return;
+    if (expanded) setRailOpen(false);
     expanded_ = expanded;
     SetWindowTextW(expand_, expanded ? L"还原预览" : L"放大预览");
     ui::tip(tips_, expand_, expanded ? L"还原预览" : L"放大预览", true);
     layout();
-    if (!expanded) refreshTree();
     preview();
     if (expanded) SetFocus(expand_);
     else focusList();
@@ -980,12 +1027,12 @@ void App::draw(HDC dc) {
         for (const int x : {rail_.right, sidebar_.right}) fill(dc, RECT{x-stroke,0,x,h}, bayEdge);
         const int cy = (searchBox_.top + searchBox_.bottom) / 2;
         const int brandY = u(compact ? 30 : 39);
-        const bool tightBrand = !slim_ && rail_.right < u(190);
+        const bool tightBrand = railOpen_ && rail_.right < u(190);
         const int logoSize = u(tightBrand ? 26 : 30);
-        const int logoX = slim_ ? (rail_.right - logoSize) / 2 : u(tightBrand ? 10 : 23);
+        const int logoX = railOpen_ ? u(tightBrand ? 10 : 23) : (rail_.right - logoSize) / 2;
         DrawIconEx(dc, logoX, brandY - logoSize/2, icon_, logoSize, logoSize, 0, nullptr, DI_NORMAL);
-        if (!slim_) {
-            const int brandEnd = rail_.right - u(favoritesOnly_ ? 46 : 8);
+        if (railOpen_) {
+            const int brandEnd = rail_.right - u(8);
             drawText(dc, tightBrand ? strong_ : wordmark_, ink, L"CopiPop",
                      RECT{logoX + logoSize + u(tightBrand ? 5 : 8), 0, brandEnd, 2*brandY});
             const int x = u(rail_.right < u(175) ? 9 : 14);
@@ -1152,7 +1199,7 @@ bool App::drawItem(const DRAWITEMSTRUCT& item) {
             const COLORREF tone = active || pressed ? panel : ink;
             const auto text = id == historyId ? L"历史" : L"收藏";
             const auto icon = id == historyId ? L"\uE81C" : active ? L"\uE735" : L"\uE734";
-            if (slim_) {
+            if (!railOpen_) {
                 drawText(dc, tileFont_, tone, icon, r, centered);
             } else {
                 drawText(dc, glyph_, tone, icon, RECT{u(13),0,u(35),r.bottom}, centered);
@@ -1177,19 +1224,17 @@ bool App::drawItem(const DRAWITEMSTRUCT& item) {
                 index ? kinds[index-1].name : L"全部类型", RECT{u(40),0,r.right-u(36),r.bottom});
             drawText(dc, small_, tone, std::to_wstring(typeCounts_[index]),
                 RECT{r.right-u(40),0,r.right-u(11),r.bottom}, DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
-        } else if (id == toggleGroupsId || id == addGroupId || id == optionsId) {
+        } else if (id == addGroupId || id == optionsId) {
             fill(dc, r, bayRail);
             if (hover || pressed) rounded(dc, r, u(14), tabTrack, tabTrack);
             const auto tone = hover || pressed ? accent : muted;
             const int cy = r.bottom/2;
             if (id == addGroupId) {
                 drawFolder(dc, mid-u(2), cy-u(2), tone, true);
-            } else if (id == optionsId) {
-                const int cx = slim_ ? mid : u(22);
-                drawText(dc, glyph_, tone, L"\uE713", RECT{cx-u(11),0,cx+u(11),r.bottom}, centered);
-                if (!slim_) drawText(dc, font_, tone, L"快捷键设置", RECT{u(42),0,r.right,r.bottom});
             } else {
-                drawSidebarMark(dc, mid, cy, u(24), slim_, hover || pressed ? tabTrack : bayRail);
+                const int cx = railOpen_ ? u(22) : mid;
+                drawText(dc, glyph_, tone, L"\uE713", RECT{cx-u(11),0,cx+u(11),r.bottom}, centered);
+                if (railOpen_) drawText(dc, font_, tone, L"快捷键设置", RECT{u(42),0,r.right,r.bottom});
             }
         } else if (id == filterSummaryId) {
             fill(dc, r, panel);
@@ -1448,7 +1493,7 @@ LRESULT CALLBACK App::historyProc(HWND list, UINT message, WPARAM wParam, LPARAM
             return 0;
         }
         if (app.hitRow({GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)}) < 0) return 0;
-        if (message == WM_LBUTTONDOWN && app.favoritesOnly_ && !app.folded_ && !app.busy_ &&
+        if (message == WM_LBUTTONDOWN && app.favoritesOnly_ && !app.busy_ &&
             !(wParam & (MK_CONTROL | MK_SHIFT))) {
             POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
             app.alignHistory(pt.y);
@@ -1484,7 +1529,8 @@ LRESULT CALLBACK App::historyProc(HWND list, UINT message, WPARAM wParam, LPARAM
         app.alignHistory();
         break;
     case WM_SIZE:
-        app.alignHistory();
+        // A width-only resize on hover must keep the current fractional scroll position.
+        if (std::exchange(app.historyViewport_.height, HIWORD(lParam)) != HIWORD(lParam)) app.alignHistory();
         app.historyViewport_.releaseBuffer();
         break;
     case WM_NCDESTROY:
@@ -1712,7 +1758,7 @@ std::vector<uint64_t> App::selectedIds() const {
 }
 
 void App::refreshTree() {
-    if (!favoritesOnly_ || folded_ || expanded_ || groupDrag_) return;
+    if (!favoritesOnly_ || !railOpen_ || expanded_) return;
     tree_.refresh(store_.groups(), store_.items(), rootOnly_ ? GroupTree::rootOnly : folder_);
     SetWindowTextW(addGroup_, folder_.empty() ? L"新建分组" : L"添加子分类");
     ui::tip(tips_, addGroup_, folder_.empty() ? L"新建分组" : L"添加子分类", true);
@@ -1822,6 +1868,7 @@ void App::endGroupDrag() {
     KillTimer(window_, dragTimer);
     TreeView_SelectDropTarget(tree_.window, nullptr);
     if (GetCapture() == window_) ReleaseCapture();
+    scheduleRail(pointerOnRail());
     SetCursor(LoadCursorW(nullptr, IDC_ARROW));
 }
 
@@ -1839,6 +1886,15 @@ void App::trackGroupDrag(POINT point, bool release) {
             preview();
         }
         return;
+    }
+    if (!railOpen_) {
+        // A drop must target a visible row. Crossing the compact rail exposes the tree immediately.
+        if (release) { endGroupDrag(); return; }
+        if (!PtInRect(&rail_, point)) {
+            SetCursor(LoadCursorW(nullptr, IDC_NO));
+            return;
+        }
+        setRailOpen(true);
     }
     MapWindowPoints(window_, tree_.window, &point, 1);
     const auto node = tree_.hit(point);
@@ -1925,10 +1981,8 @@ void App::updateFilters() {
     if (typeFilter_) add(kinds[typeFilter_ - 1].name);
     if (timeFilter_) add(timeNames[timeFilter_]);
     if (!sourceFilter_.empty()) add(sourceName(sourceFilter_));
-    if (!favoritesOnly_ || folded_) {
-        if (rootOnly_) add(L"未分组");
-        if (!folder_.empty()) add(folder_);
-    }
+    if (rootOnly_) add(L"未分组");
+    if (!folder_.empty()) add(folder_);
     const bool reflow = favoriteLayout_ != favoritesOnly_ || activeFilters_.empty() != next.empty();
     hasQuery_ = query;
     if (activeFilters_ != next) {
@@ -1948,7 +2002,7 @@ void App::focusList() {
 void App::rebuildList(uint64_t focus) {
     if (!favoritesOnly_ || !folder_.empty()) rootOnly_ = false;
     updateFilters();
-    refreshTree();
+    if (!groupDrag_) refreshTree();
     alignHistory();
     // An explicit target (e.g. a just-created clip) takes precedence over the old caret.
     auto original = focus ? std::vector<uint64_t>{focus} : selectedIds();
@@ -3207,15 +3261,6 @@ void App::doCommand(int command) {
     case newMarkdownId: edit(true, true); break;
     case editMarkdownId: edit(false, true); break;
     case moreId: actions(more_, false); break;
-    case toggleGroupsId:
-        folded_ = !folded_;
-        SetWindowTextW(toggleGroups_, folded_ ? L"展开分组" : L"收起分组");
-        ui::tip(tips_, toggleGroups_, folded_ ? L"展开分组" : L"收起分组", true);
-        updateFilters();
-        layout();
-        refreshTree();
-        preview();
-        break;
     case addGroupId: doCommand(folder_.empty() ? createGroupId : childGroupId); break;
     case childGroupId:
     case createGroupId:
@@ -3599,6 +3644,7 @@ void App::hideAndReturnFocus() {
 
 bool App::handleInput(const MSG& message) {
     if (busy_ || !IsWindowVisible(window_)) return false;
+    trackRail(message);
     if (message.message == WM_MOUSEWHEEL && message.hwnd != list_ &&
         (message.hwnd == window_ || IsChild(window_, message.hwnd)) &&
         WindowFromPoint(POINT{GET_X_LPARAM(message.lParam), GET_Y_LPARAM(message.lParam)}) == list_) {
@@ -3609,6 +3655,18 @@ bool App::handleInput(const MSG& message) {
     const auto key = message.wParam;
     const auto focus = GetFocus();
     const bool control = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+    if (!expanded_ && !groupDrag_ && key == VK_RIGHT && !control &&
+        (focus == favorites_ || focus == history_ || focus == options_)) {
+        setRailOpen(true);
+        railKeyboard_ = true;
+        const HWND target = favoritesOnly_ ? tree_.window : typeButtons_[typeFilter_];
+        SetFocus(IsWindowVisible(target) ? target : typeButtons_.front());
+        return true;
+    }
+    if (railOpen_ && railControl(focus) && key >= VK_LEFT && key <= VK_DOWN) {
+        cancelRailTimer();
+        railKeyboard_ = true;
+    }
     if (key == VK_F3 && textPreview_.pages().total()) {
         navigateText(GetKeyState(VK_SHIFT) & 0x8000 ? -1 : 1, false);
         return true;
@@ -3619,6 +3677,7 @@ bool App::handleInput(const MSG& message) {
     }
     if (key == VK_ESCAPE) {
         if (groupDrag_) { endGroupDrag(); return true; }
+        if (railOpen_ && railControl(focus)) { setRailOpen(false); return true; }
         if (expanded_) {
             setExpanded(false);
             return true;
@@ -3755,7 +3814,10 @@ LRESULT App::process(UINT message, WPARAM wParam, LPARAM lParam) {
         return 0;
     }
     case WM_SIZE:
-        if (search_ && wParam != SIZE_MINIMIZED) {
+        if (wParam == SIZE_MINIMIZED) {
+            if (groupDrag_) endGroupDrag();
+            setRailOpen(false);
+        } else if (search_) {
             layout();
             const auto action = IsZoomed(window_) ? L"还原" : L"最大化";
             if (controlText(maximize_) != action) {
@@ -3768,6 +3830,7 @@ LRESULT App::process(UINT message, WPARAM wParam, LPARAM lParam) {
     case WM_SHOWWINDOW:
         if (!wParam) {
             if (groupDrag_) endGroupDrag();
+            setRailOpen(false);
             if (PrivacySession::temporary(lastPreviewId_)) {
                 SetWindowTextW(body_,L"");
                 if (markdown_) SetWindowTextW(markdown_,L"");
@@ -3844,6 +3907,16 @@ LRESULT App::process(UINT message, WPARAM wParam, LPARAM lParam) {
         capture();
         return 0;
     case WM_TIMER:
+        if (wParam == railTimer) {
+            if (!railPending_) return 0;
+            if (busy_ || groupDrag_ || !IsWindowEnabled(window_) || !IsWindowVisible(window_)) {
+                cancelRailTimer();
+                return 0;
+            }
+            if (GetCapture()) return 0; // Wait until a scrollbar or button press is released.
+            setRailOpen(pointerOnRail());
+            return 0;
+        }
         if (wParam == dragTimer && groupDrag_) {
             POINT pt{};
             GetCursorPos(&pt);
@@ -3940,8 +4013,14 @@ LRESULT App::process(UINT message, WPARAM wParam, LPARAM lParam) {
             actions(nullptr, false, true);
         }
         return 0;
+    case WM_EXITMENULOOP:
+    case WM_ENABLE:
+        if (railOpen_ && (message == WM_EXITMENULOOP || wParam)) scheduleRail(pointerOnRail());
+        break;
     case WM_ACTIVATE:
-        if (LOWORD(wParam) != WA_INACTIVE) {
+        if (LOWORD(wParam) == WA_INACTIVE) {
+            if (!busy_ && !groupDrag_) setRailOpen(false);
+        } else {
             if (!busy_ && list_) syncNotes(false);
             if (!busy_) rememberTarget(reinterpret_cast<HWND>(lParam));
         }
@@ -4024,6 +4103,7 @@ LRESULT App::process(UINT message, WPARAM wParam, LPARAM lParam) {
         return TRUE;
     case WM_DESTROY:
         closing_ = true;
+        cancelRailTimer();
         KillTimer(window_, captureTimer);
         if (monitor_.window()) monitor_.stop();
         else if (listen_) RemoveClipboardFormatListener(window_);

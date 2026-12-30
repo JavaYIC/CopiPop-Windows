@@ -17,6 +17,16 @@ static int confirmation = IDNO;
 static int dialogs = 0;
 static unsigned popupItems = 0;
 static bool ctrl = false, shift = false;
+static HWND cursorTarget = nullptr;
+static POINT cursorPoint{};
+static BOOL cursorPos(POINT* point) {
+    if (!cursorTarget) return GetCursorPos(point);
+    *point = cursorPoint;
+    return TRUE;
+}
+static HWND hitWindow(POINT point) {
+    return cursorTarget ? cursorTarget : WindowFromPoint(point);
+}
 static SHORT keyState(int key) {
     return (ctrl && key == VK_CONTROL) || (shift && key == VK_SHIFT) ? static_cast<SHORT>(0x8000) : 0;
 }
@@ -56,7 +66,11 @@ static bool testKeys(HWND window, DWORD written) {
 #define TrackPopupMenu qa::menu
 #define activatePasteTarget qa::testFocus
 #define sendPaste qa::testKeys
+#define GetCursorPos qa::cursorPos
+#define WindowFromPoint qa::hitWindow
 #include "../src/main.cpp"
+#undef WindowFromPoint
+#undef GetCursorPos
 #undef AddClipboardFormatListener
 #undef RemoveClipboardFormatListener
 #undef sendPaste
@@ -689,8 +703,12 @@ struct AppTests {
             return SendMessageW(window, WM_NCHITTEST, 0, MAKELPARAM(pt.x, pt.y));
         };
         CHECK(hit(app.u(2), app.u(3)) == HTTOPLEFT && hit(bounds.right - app.u(2), app.u(3)) == HTTOPRIGHT);
-        CHECK(hit(app.u(200), app.u(3)) == HTTOP && hit(app.u(144), app.u(16)) == HTCAPTION);
-        if (!app.expanded_) CHECK(hit(app.u(120), app.u(92)) == HTCLIENT);
+        CHECK(hit(app.u(200), app.u(3)) == HTTOP && hit(app.u(32), app.u(16)) == HTCAPTION);
+        if (!app.expanded_) {
+            const auto nav = qa::relativeBox(window, app.history_);
+            CHECK(hit((nav.left + nav.right) / 2, (nav.top + nav.bottom) / 2) == HTCLIENT);
+            if (app.searching_) CHECK(hit(app.searchBox_.left + app.u(12), app.searchBox_.top + app.u(12)) == HTCLIENT);
+        }
         if (!shots.empty() && name) {
             for (int i = 0; i < 15; ++i) { qa::pump(); Sleep(5); }
             app.thumbnails_.collect();
@@ -1019,10 +1037,61 @@ struct AppTests {
         DeleteDC(item.hDC);
     }
 
+    // Exercise the real input filter and WM_TIMER without moving the user's pointer.
+    void railPointer(HWND hit, UINT event = WM_MOUSEMOVE, bool settle = true) {
+        POINT point{app.u(28), app.u(28)};
+        CHECK(ClientToScreen(hit, &point));
+        qa::cursorPoint = point;
+        qa::cursorTarget = hit;
+        MSG msg{};
+        msg.hwnd = event == WM_MOUSELEAVE ? app.history_ : hit;
+        msg.message = event;
+        msg.pt = point;
+        CHECK(!app.handleInput(msg));
+        if (settle) SendMessageW(window, WM_TIMER, railTimer, 0);
+        qa::cursorTarget = nullptr;
+    }
+
+    void waitForRail(HWND hit, UINT event) {
+        railPointer(hit, event, false);
+        CHECK(app.railPending_);
+        qa::cursorTarget = hit;
+        const auto until = GetTickCount64() + 2500;
+        while (app.railPending_ && GetTickCount64() < until) {
+            qa::pump();
+            Sleep(2);
+        }
+        qa::cursorTarget = nullptr;
+        CHECK(!app.railPending_);
+    }
+
     void sunnyBayChecks() {
         // Measure the native client, not the Windows resize border around it.
         view(nullptr, 1142, 697);
-        CHECK(app.rail_.right == 205 && app.sidebar_.right == 523);
+        CHECK(!app.railOpen_ && app.rail_.right == 66 && app.sidebar_.right == 523);
+        CHECK(!GetDlgItem(window, 278) && !IsWindowVisible(app.typeButtons_[0]));
+        const auto preview = app.imageBox_;
+        railPointer(app.history_, WM_MOUSEMOVE, false);
+        CHECK(!app.railOpen_ && app.railPending_);
+        railPointer(app.list_, WM_MOUSELEAVE);
+        CHECK(!app.railOpen_ && !app.railPending_); // passing over the rail does not open it
+        SetFocus(app.history_);
+        CHECK(key(VK_RIGHT) && GetFocus() == app.typeButtons_[0]);
+        CHECK(key(VK_ESCAPE) && !app.railOpen_ && GetFocus() == app.list_);
+        SetFocus(app.history_);
+        CHECK(key(VK_RIGHT) && app.railKeyboard_);
+        railPointer(app.list_, WM_LBUTTONDOWN);
+        CHECK(!app.railOpen_ && !app.railKeyboard_);
+        waitForRail(window, WM_NCMOUSEMOVE);
+        CHECK(app.railOpen_ && app.rail_.right == 205 && app.sidebar_.right == 523);
+        CHECK(EqualRect(&preview, &app.imageBox_));
+        railPointer(app.list_, WM_MOUSEMOVE, false);
+        CHECK(app.railPending_ && app.railOpen_);
+        railPointer(app.typeButtons_[1], WM_MOUSELEAVE);
+        CHECK(!app.railPending_ && app.railOpen_); // crossing children cancels a pending close
+        waitForRail(app.list_, WM_MOUSELEAVE);
+        CHECK(!app.railOpen_);
+        railPointer(app.history_);
         checkNavigationCorners(app.history_, 0, brand::bayNavigation);
         checkNavigationCorners(app.history_, ODS_SELECTED, brand::selectedInk);
         CHECK(app.imageBox_.right - app.imageBox_.left == 547);
@@ -1059,7 +1128,7 @@ struct AppTests {
         const auto copy = qa::relativeBox(window, app.copy_);
         CHECK(doc.top == app.imageBox_.top && doc.bottom == app.imageBox_.bottom);
         CHECK(paste.bottom < doc.top && copy.right < paste.left && paste.top == copy.top);
-        CHECK(qa::relativeBox(window, app.toggleGroups_).bottom < qa::relativeBox(window, app.history_).top);
+        CHECK(IsWindowVisible(app.tree_.window) && IsWindowVisible(app.addGroup_));
         CHECK(qa::relativeBox(window, app.options_).top > qa::relativeBox(window, app.tree_.window).bottom);
         CHECK(app.featuredCount_ == 0 && app.visible_.front().id == 1);
         const auto path = app.store_.favoriteFile(2);
@@ -1074,46 +1143,47 @@ struct AppTests {
         CHECK(app.featuredCount_ == 0 && app.visible_.front().id == 1 && app.current() == 2);
         CHECK(app.find(2)->pinned && app.store_.favoriteFile(2) == path && std::filesystem::exists(path));
 
-        // Measure the blue pane across the centre of the owner-drawn button.
-        // The pane should shrink with the sidebar, but its hit target stays fixed.
-        const auto paneWidth = [&](bool folded) {
-            const auto toggle = app.toggleGroups_;
-            CHECK(app.folded_ == folded && app.current() == 2 && IsWindowVisible(toggle));
-            CHECK(!!IsWindowVisible(app.tree_.window) == !folded);
-            DRAWITEMSTRUCT item{};
-            item.CtlType = ODT_BUTTON;
-            item.CtlID = toggleGroupsId;
-            item.itemAction = ODA_DRAWENTIRE;
-            item.hwndItem = toggle;
-            const int side = app.u(32);
-            CHECK(GetClientRect(toggle, &item.rcItem) && item.rcItem.right == side && item.rcItem.bottom == side);
-            item.hDC = CreateCompatibleDC(nullptr);
-            const auto surface = CreateBitmap(side, side, 1, 32, nullptr);
-            CHECK(item.hDC && surface);
-            const auto prev = SelectObject(item.hDC, surface);
-            const auto painted = SendMessageW(window, WM_DRAWITEM, toggleGroupsId, reinterpret_cast<LPARAM>(&item));
-            int width = 0;
-            for (int x = 0; x < side; ++x) {
-                const auto rgb = GetPixel(item.hDC, x, side / 2);
-                if (rgb == RGB(83,136,217)) ++width;
-            }
-            SelectObject(item.hDC, prev);
-            DeleteObject(surface);
-            DeleteDC(item.hDC);
-            CHECK(painted && width > 0);
-            return width;
-        };
         for (const int dpi : {96, 120, 144, 192}) {
             view(nullptr, 884, 505, dpi);
-            const int wide = paneWidth(false);
+            const auto wide = app.rail_.right;
+            const auto card = app.card_;
+            const auto top = app.listBox_.top;
             checkNavigationCorners(app.favorites_, 0, brand::bayNavigation);
             checkNavigationCorners(app.favorites_, ODS_FOCUS, brand::bayNavigation);
-            SendMessageW(app.toggleGroups_, BM_CLICK, 0, 0);
+            app.historyViewport_.rowOffset = 7;
+            app.historyViewport_.wheelRemainder = 13;
+            railPointer(app.list_);
+            CHECK(!app.railOpen_ && app.rail_.right == app.u(66) && app.current() == 2);
+            CHECK(!IsWindowVisible(app.tree_.window) && !IsWindowVisible(app.addGroup_));
+            CHECK(EqualRect(&card, &app.card_) && app.listBox_.top == top);
             checkNavigationCorners(app.favorites_, ODS_FOCUS | ODS_NOFOCUSRECT, brand::bayNavigation);
-            CHECK(paneWidth(true) < wide);
-            SendMessageW(app.toggleGroups_, BM_CLICK, 0, 0);
-            CHECK(paneWidth(false) == wide);
+            qa::checkBounds(window);
+            railPointer(app.favorites_);
+            CHECK(app.railOpen_ && app.rail_.right == wide && wide > app.u(66));
+            CHECK(IsWindowVisible(app.tree_.window) && IsWindowVisible(app.addGroup_));
+            CHECK(app.historyViewport_.rowOffset == 7 && app.historyViewport_.wheelRemainder == 13);
+            app.alignHistory();
+            qa::checkBounds(window);
         }
+        railPointer(app.list_);
+        SetFocus(app.favorites_);
+        CHECK(key(VK_RIGHT) && GetFocus() == app.tree_.window && app.railOpen_);
+        CHECK(key(VK_ESCAPE) && !app.railOpen_ && GetFocus() == app.list_);
+        railPointer(app.favorites_);
+
+        // A menu runs a nested message loop. Hold the tree until that loop exits.
+        railPointer(app.list_, WM_MOUSEMOVE, false);
+        app.busy_ = true;
+        SendMessageW(window, WM_TIMER, railTimer, 0);
+        CHECK(app.railOpen_ && !app.railPending_);
+        qa::cursorTarget = app.list_;
+        SendMessageW(window, WM_EXITMENULOOP, TRUE, 0);
+        app.busy_ = false;
+        CHECK(app.railPending_);
+        SendMessageW(window, WM_TIMER, railTimer, 0);
+        qa::cursorTarget = nullptr;
+        CHECK(!app.railOpen_);
+        railPointer(app.favorites_);
 
         // Exercise both sides of the icon-only breakpoint and the empty / multi-select states.
         for (const int width : {665, 780, 812, 884, 980, 1142}) {
@@ -1128,6 +1198,7 @@ struct AppTests {
         CHECK(IsWindowVisible(app.emptyAction_) && !IsWindowVisible(app.feature_));
         command(closeSearchId);
         view(nullptr, 1142, 697);
+        railPointer(app.list_);
         command(historyId);
         app.rebuildList(1);
     }
@@ -1136,7 +1207,9 @@ struct AppTests {
         const auto hotkey = [&](int id) { SendMessageW(window, WM_HOTKEY, id, 0); };
         const auto tree = app.tree_.window;
         hotkey(favoritesHotkey);
-        CHECK(app.favoritesOnly_ && IsWindowVisible(tree) && app.visible_.size() == 7);
+        CHECK(app.favoritesOnly_ && !app.railOpen_ && !IsWindowVisible(tree) && app.visible_.size() == 7);
+        railPointer(app.favorites_);
+        CHECK(IsWindowVisible(tree));
 
         // A new clipboard item while hidden must not move the favorites viewport.
         view(nullptr, 884, 505);
@@ -1166,6 +1239,8 @@ struct AppTests {
         CHECK(app.current() == selectedId && SendMessageW(app.list_, LB_GETTOPINDEX, 0, 0) == 1);
         view(nullptr);
 
+        CHECK(!app.railOpen_ && !IsWindowVisible(tree));
+        railPointer(app.favorites_);
         auto node = TreeView_GetRoot(tree);
         while (node && app.tree_.row(node)->key != L"旅行\\镰仓") node = TreeView_GetNextVisible(tree, node);
         CHECK(node && TreeView_SelectItem(tree, node) && app.visible_.size() == 2);
@@ -1356,20 +1431,23 @@ struct AppTests {
 
     void groupChecks() {
         command(favoritesId);
+        railPointer(app.favorites_);
         const auto tree = app.tree_.window;
         const auto all = TreeView_GetRoot(tree);
         CHECK(all && app.tree_.row(all)->count == 7);
         auto unassigned = TreeView_GetNextSibling(tree, all);
         CHECK(TreeView_SelectItem(tree, unassigned));
         CHECK(app.rootOnly_ && app.visible_.size() == 1 && app.current() == 7);
-        command(toggleGroupsId);
+        const auto filteredTop = app.listBox_.top;
+        railPointer(app.list_);
+        CHECK(app.listBox_.top == filteredTop);
         command(historyId);
         SendMessageW(window, WM_HOTKEY, favoritesHotkey, 0);
-        CHECK(app.rootOnly_ && app.folded_ && app.current() == 7);
+        CHECK(app.rootOnly_ && !app.railOpen_ && app.current() == 7);
         CHECK(!app.activeFilters_.empty() && !IsWindowVisible(tree));
         command(filterSummaryId);
         CHECK(!app.rootOnly_ && app.visible_.size() == 7);
-        command(toggleGroupsId);
+        railPointer(app.favorites_);
         CHECK(IsWindowVisible(tree));
         const auto group = [&](int id, const wchar_t* name) {
             qa::exerciseDialog(window, [&] { command(id); }, [&](HWND form) {
@@ -1409,8 +1487,14 @@ struct AppTests {
             CHECK(TreeView_GetItemRect(tree, target, &dest, TRUE));
             POINT pt{dest.left + 4, (dest.top + dest.bottom) / 2};
             MapWindowPoints(tree, window, &pt, 1);
+            railPointer(app.list_);
+            CHECK(!app.railOpen_);
             SendMessageW(app.list_, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(12, source.top + 5));
             CHECK(app.groupDrag_ && !app.groupDrag_->active);
+            SendMessageW(window, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(app.u(24), pt.y));
+            CHECK(app.railOpen_ && IsWindowVisible(tree));
+            railPointer(app.list_);
+            CHECK(app.railOpen_ && app.groupDrag_);
             SendMessageW(window, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(pt.x, pt.y));
             CHECK(app.groupDrag_ && app.groupDrag_->active && app.groupDrag_->hover == target);
             if (cancel) CHECK(key(VK_ESCAPE));
@@ -1620,8 +1704,8 @@ struct AppTests {
         const auto cycle = [&] {
             command(favoritesId);
             app.rebuildList(2);
-            command(toggleGroupsId);
-            command(toggleGroupsId);
+            railPointer(app.favorites_);
+            railPointer(app.list_);
             command(historyId);
             SetWindowTextW(app.search_, L"pm");
             command(closeSearchId);
@@ -1662,7 +1746,9 @@ struct AppTests {
         sunnyBayChecks();
         CHECK(qa::nameOf(app.history_) == L"历史，当前视图");
         SendMessageW(app.favorites_, BM_CLICK, 0, 0);
-        CHECK(app.visible_.size() == 7 && IsWindowVisible(app.tree_.window));
+        CHECK(app.visible_.size() == 7 && !IsWindowVisible(app.tree_.window));
+        railPointer(app.favorites_);
+        CHECK(IsWindowVisible(app.tree_.window));
         app.rebuildList(2);
         view(L"favorites");
         markdownChecks();
@@ -1673,9 +1759,8 @@ struct AppTests {
         view(nullptr, 665, 434, 144);
         view(nullptr, 665, 434, 192);
         view(nullptr, 1156, 704);
-        command(toggleGroupsId);
+        railPointer(app.list_);
         view(L"folded");
-        command(toggleGroupsId);
         command(historyId);
         SendMessageW(app.findButton_, BM_CLICK, 0, 0);
         CHECK(app.searching_ && GetFocus() == app.search_);
