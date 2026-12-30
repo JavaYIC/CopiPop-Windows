@@ -281,6 +281,18 @@ public:
         case Icon::PocketCat:
             pocketCat();
             break;
+        case Icon::Ears:
+            // The type badge covers the lower edge of each ear.
+            for (float sign : {-1.f, 1.f}) {
+                const auto x = [sign](float v) { return 12.f + sign * v; };
+                move(x(11), 12);
+                curve(x(11.6f), 6, x(11.8f), .4f, x(9.7f), .4f);
+                quad(x(8), .4f, x(1.1f), 6.1f);
+                to(x(2), 13); fill(main);
+                move(x(8.8f), 3.4f); quad(x(9.4f), 3.2f, x(9.3f), 7.4f);
+                to(x(5.3f), 5.7f); fill(detail);
+            }
+            break;
         case Icon::Paw:
         case Icon::PawRaised:
             paw(icon == Icon::PawRaised);
@@ -433,8 +445,9 @@ void drawIcon(HDC dc, Icon icon, const RECT& bounds, int size, COLORREF ink, COL
     static IconSheet<8, 6, 64> cache;
     static IconSheet<2, 2, 192> markers;
     const int left = (bounds.left+bounds.right-size)/2, top = (bounds.top+bounds.bottom-size)/2;
-    if (icon == Icon::PocketCat ? markers.draw(dc, icon, left, top, size, ink, detail)
-                                : cache.draw(dc, icon, left, top, size, ink, detail)) return;
+    const bool marker = icon == Icon::PocketCat || icon == Icon::Ears;
+    if (marker ? markers.draw(dc, icon, left, top, size, ink, detail)
+               : cache.draw(dc, icon, left, top, size, ink, detail)) return;
     Graphics g(dc);
     g.SetPageUnit(UnitPixel);
     g.SetSmoothingMode(SmoothingModeAntiAlias);
@@ -446,7 +459,7 @@ void drawIcon(HDC dc, Icon icon, const RECT& bounds, int size, COLORREF ink, COL
     Drawing(g, ink, detail).paint(icon);
 }
 
-void drawFace(HDC dc, const RECT& bounds, int diameter, COLORREF surface, COLORREF border) {
+void drawFace(HDC dc, const RECT& bounds, int diameter, COLORREF surface, COLORREF border, FaceStyle style) {
     const int w = bounds.right - bounds.left, h = bounds.bottom - bounds.top;
     if (w < 2 || h < 2 || !drawingAvailable()) {
         rounded(dc, bounds, diameter, surface, border);
@@ -459,18 +472,37 @@ void drawFace(HDC dc, const RECT& bounds, int diameter, COLORREF surface, COLORR
     const float inset = edged ? .5f : 0.f;
     const float d = static_cast<float>(std::clamp(diameter, 2, std::min(w,h))) - 2 * inset;
     const float l = bounds.left + inset, t = bounds.top + inset;
-    const float r = bounds.right - inset - d, b = bounds.bottom - inset - d;
+    const float r = bounds.right - inset, b = bounds.bottom - inset;
+    const float tl = style == FaceStyle::Page ? d * 12/27 : d;
+    const float br = style == FaceStyle::Pocket ? d * 8/21 : d;
     GraphicsPath shape;
-    shape.AddArc(l,t,d,d,180.f,90.f);
-    shape.AddArc(r,t,d,d,270.f,90.f);
-    shape.AddArc(r,b,d,d,0.f,90.f);
-    shape.AddArc(l,b,d,d,90.f,90.f);
+    shape.AddArc(l, t, tl, tl, 180.f, 90.f);
+    shape.AddArc(r - d, t, d, d, 270.f, 90.f);
+    shape.AddArc(r - br, b - br, br, br, 0.f, 90.f);
+    shape.AddArc(l, b - d, d, d, 90.f, 90.f);
+    if (style == FaceStyle::Page) {
+        // Small, rounded speech-bubble tail. Its outermost edge is in the gutter.
+        const float unit = d / 54.f;
+        shape.AddBezier(l, t + 45 * unit, l - 5 * unit, t + 41 * unit, l - 7 * unit, t + 34 * unit, l - 8 * unit, t + 25 * unit);
+        shape.AddBezier(l - 8 * unit, t + 25 * unit, l - 8 * unit, t + 21 * unit, l - 3 * unit, t + 23 * unit, l, t + 21 * unit);
+    }
     shape.CloseFigure();
     SolidBrush brush(rgb(surface));
     g.FillPath(&brush, &shape);
     if (edged) {
         Pen pen(rgb(border));
         g.DrawPath(&pen, &shape);
+    }
+    if (style == FaceStyle::Pocket && surface == brand::selected) {
+        const float unit = d / 42.f;
+        const float x = r - 6 * unit, y = b - 3 * unit;
+        GraphicsPath fold;
+        fold.AddLine(x - 10 * unit, y, x, y - 10 * unit);
+        fold.AddArc(x - 8 * unit, y - 8 * unit, 8 * unit, 8 * unit, 0.f, 90.f);
+        fold.CloseFigure();
+        const auto ink = rgb(brand::iconInk);
+        SolidBrush shade(Color(43, ink.GetR(), ink.GetG(), ink.GetB()));
+        g.FillPath(&shade, &fold);
     }
 }
 

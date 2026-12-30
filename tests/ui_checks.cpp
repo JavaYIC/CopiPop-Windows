@@ -484,6 +484,15 @@ struct AppTests {
         CHECK(qa::copiedText() == L"next version" && app.feedbackText_.find(L"为空") != std::wstring::npos);
         qa::writeFile(file, "during scan");
         app.syncNotes(false);
+        if (app.scanPending_) {
+            // The scanner briefly holds the file read-only. Write after it
+            // closes the handle, but before the UI applies its stale result.
+            MSG pending{};
+            const auto until = GetTickCount64() + 5000;
+            while (!PeekMessageW(&pending, window, notesReadyMessage, notesReadyMessage, PM_NOREMOVE)
+                   && GetTickCount64() < until) Sleep(1);
+            CHECK(pending.message == notesReadyMessage);
+        }
         qa::writeFile(file, "last version");
         CHECK(ready() && app.find(id)->text == L"last version");
         std::filesystem::rename(file, app.store_.favoritesFolder() / L"rename.md");
@@ -754,6 +763,7 @@ struct AppTests {
     void interactionChecks() {
         // Four combined notches must travel exactly as far as four separate messages.
         int remainder = 0, split = 0;
+        constexpr int historyRowHeight = ui::PocketLayout::regularRow;
         const auto limit = 10000 * historyRowHeight;
         for (int i = 0; i != 4; ++i) split = wheelPosition(split, limit, 3 * historyRowHeight, 120, remainder);
         CHECK(split == 12 * historyRowHeight);
@@ -1036,15 +1046,27 @@ struct AppTests {
         CHECK(SendMessageW(app.railHost_, WM_DRAWITEM, item.CtlID, reinterpret_cast<LPARAM>(&item)));
         const auto pixel = [&](int x, int y) { return GetPixel(item.hDC, x, y); };
         const bool focus = (state & ODS_FOCUS) && !(state & ODS_NOFOCUSRECT);
-        CHECK(pixel(0, 0) == brand::bayRail && pixel(w/2, 0) == face);
-        CHECK(pixel(w/2, app.u(2)) == (focus ? brand::selectedInk : face));
-        CHECK(pixel(w/2, app.u(2)+1) == face);
-        const int radius = (app.u(18) + 1) / 2;
+        const int pad = app.u(6), ring = pad + app.u(2);
+        const bool top = button == app.history_;
+        CHECK(pixel(0, top ? 0 : h - 1) == brand::bayRail);
+        CHECK(pixel(0, top ? h - 1 : 0) == brand::panel);
+        CHECK(pixel(w / 2, 0) == brand::panel && pixel(w / 2, pad) == face);
+        CHECK(pixel(w / 2, ring) == (focus ? brand::selectedInk : face));
+        CHECK(pixel(w / 2, ring + 1) == face);
+        // Check the rendered control first. Then isolate the backing, so
+        // the asymmetric clock and star cannot mask errors in the circles.
+        CHECK(pixel(ring, h / 2) == (focus ? brand::selectedInk : face));
+        drawNavigationSurface(item.hDC, item.rcItem, app.dpi_, face,
+                              focus ? brand::selectedInk : CLR_INVALID, top);
+        const int radius = (h + 1) / 2;
         std::set<COLORREF> shades;
         bool mirrored = true, monotone = true;
-        for (int y = 0; y < radius; ++y) {
-            COLORREF last = brand::bayRail;
-            for (int x = 0; x < radius; ++x) {
+        for (int y = pad; y < radius; ++y) {
+            COLORREF last = brand::panel;
+            for (int x = pad; x < radius; ++x) {
+                // Only the inner disk is symmetric. The two halves share a backing.
+                const int dx = h - 2 * x, dy = h - 2 * y;
+                if (dx*dx + dy*dy > h*h) continue;
                 const auto p = pixel(x, y);
                 mirrored &= p == pixel(y, x) && p == pixel(w-1-x, y) &&
                             p == pixel(x, h-1-y) && p == pixel(w-1-x, h-1-y);
@@ -1055,7 +1077,7 @@ struct AppTests {
                 monotone &= approaches(GetRValue(last), GetRValue(p), GetRValue(face)) &&
                             approaches(GetGValue(last), GetGValue(p), GetGValue(face)) &&
                             approaches(GetBValue(last), GetBValue(p), GetBValue(face));
-                if (p != face && p != brand::bayRail && p != brand::selectedInk) shades.insert(p);
+                if (p != face && p != brand::panel && p != brand::selectedInk) shades.insert(p);
                 last = p;
             }
         }
@@ -1150,11 +1172,48 @@ struct AppTests {
         CHECK(!motion.running() && motion.position() == 0.0);
     }
 
+    void pocketChecks() {
+        const int height = app.u(app.pocket_.rowDip());
+        CHECK(SendMessageW(app.list_, LB_GETITEMHEIGHT, 0, 0) == height);
+        CHECK(app.visible_.size() >= 2 && app.visible_[0].kind == Kind::Image &&
+              app.visible_[1].kind == Kind::Markdown && app.current() == app.visible_[1].id);
+        const RECT bounds{0, 0, app.listBox_.right - app.listBox_.left, height};
+        const RECT marker{0, 0, app.u(65), height};
+        qa::TestSurface row(bounds.right, height);
+        app.drawHistoryRow(row.dc, bounds, 1, true);
+        CHECK(GetPixel(row.dc, 0, 0) == brand::fieldSurface);
+        CHECK(GetPixel(row.dc, bounds.right / 2, app.u(9)) == brand::selected);
+        CHECK(row.matching(marker, brand::blueKey) > app.u(30));
+        CHECK(row.matching(marker, brand::panel) > app.u(110));
+        app.drawHistoryRow(row.dc, bounds, 0, true);
+        CHECK(row.matching(marker, brand::blueKey) == 0); // never hide a thumbnail under the cat
+        app.drawHistoryRow(row.dc, bounds, 1, false);
+        CHECK(GetPixel(row.dc, bounds.right / 2, app.u(9)) == brand::fieldSurface);
+
+        DRAWITEMSTRUCT button{};
+        button.CtlType = ODT_BUTTON;
+        button.CtlID = pasteId;
+        button.hwndItem = app.paste_;
+        button.itemAction = ODA_DRAWENTIRE;
+        CHECK(GetClientRect(app.paste_, &button.rcItem));
+        const int w = button.rcItem.right, h = button.rcItem.bottom;
+        CHECK(w == app.u(app.pocket_.compact ? 85 : 117));
+        CHECK(h == app.u(app.pocket_.compact ? 38 : 43));
+        qa::TestSurface paste(w, h);
+        button.hDC = paste.dc;
+        CHECK(app.drawItem(button));
+        CHECK(GetPixel(paste.dc, 0, 0) == brand::panel);
+        const auto color = GetPixel(paste.dc, w / 2, app.u(6));
+        CHECK(color == brand::accent || color == brand::accentHover);
+        CHECK(paste.matching({0, 0, w / 2 - app.u(7), h}, brand::onAccent) > app.u(9));
+        CHECK(paste.matching({0, h - app.u(2), w, h}, brand::accentPressed) > w / 3);
+    }
+
     void sunnyBayChecks() {
         railMotionChecks();
         // Measure the native client, not the Windows resize border around it.
         view(nullptr, 1142, 697);
-        CHECK(!app.railOpen_ && app.rail_.right == 66 && app.sidebar_.right == 523);
+        CHECK(!app.railOpen_ && app.rail_.right == 76 && app.sidebar_.right == 491);
         CHECK(!GetDlgItem(window, 278) && !GetDlgItem(app.railHost_, 278) && !IsWindowVisible(app.typeButtons_[0]));
         CHECK(IsWindow(app.railHost_) && GetParent(app.history_) == app.railHost_ && GetParent(app.tree_.window) == app.railHost_);
         const auto originalList = qa::relativeBox(window, app.list_);
@@ -1172,7 +1231,7 @@ struct AppTests {
         railPointer(app.list_, WM_LBUTTONDOWN);
         CHECK(!app.railOpen_ && !app.railKeyboard_);
         waitForRail(window, WM_NCMOUSEMOVE);
-        CHECK(app.railOpen_ && app.rail_.right == 205 && app.sidebar_.right == 523);
+        CHECK(app.railOpen_ && app.rail_.right == 220 && app.sidebar_.right == 491);
         CHECK(EqualRect(&preview, &app.imageBox_));
         const auto currentList = qa::relativeBox(window, app.list_);
         const auto currentSearch = qa::relativeBox(window, app.search_);
@@ -1192,8 +1251,16 @@ struct AppTests {
         railPointer(app.history_);
         checkNavigationCorners(app.history_, 0, brand::bayNavigation);
         checkNavigationCorners(app.history_, ODS_SELECTED, brand::tabTrack);
-        CHECK(app.imageBox_.right - app.imageBox_.left == 547);
-        CHECK(app.imageBox_.bottom - app.imageBox_.top >= 487);
+        CHECK(app.imageBox_.right - app.imageBox_.left == 566);
+        CHECK(app.visible_.size() > 1 && app.visible_[1].kind != Kind::Image);
+        const RECT historyRow{0, 0, originalList.right - originalList.left, app.u(app.pocket_.rowDip())};
+        qa::TestSurface history(historyRow.right, historyRow.bottom);
+        app.drawHistoryRow(history.dc, historyRow, 1, true);
+        const RECT ears{0, 0, app.u(65), historyRow.bottom / 2};
+        CHECK(history.matching(ears, brand::apricot) > 4);
+        app.drawHistoryRow(history.dc, historyRow, 1, false);
+        CHECK(history.matching(ears, brand::apricot) == 0);
+        CHECK(app.imageBox_.bottom - app.imageBox_.top == 443);
         // Paint only the sampled pixel into a private DC, independent of screen visibility.
         const auto dc = CreateCompatibleDC(nullptr);
         const auto sample = CreateBitmap(1, 1, 1, 32, nullptr);
@@ -1207,8 +1274,8 @@ struct AppTests {
             return GetPixel(dc, x, y);
         };
         CHECK(pixel(4, 70) == RGB(255,241,198));
-        CHECK(pixel(210, 70) == RGB(255,253,245));
-        CHECK(pixel(528, 70) == RGB(255,248,228));
+        CHECK(pixel(237, 70) == RGB(255, 249, 231));
+        CHECK(pixel(493, 70) == RGB(255, 241, 198));
         CHECK(pixel(545, 70) == RGB(255,253,245));
         SelectObject(dc, original);
         DeleteObject(sample);
@@ -1222,12 +1289,13 @@ struct AppTests {
 
         command(favoritesId);
         app.rebuildList(2);
+        pocketChecks();
         CHECK(!IsWindowVisible(app.typeButtons_[0]) && IsWindowVisible(app.feature_));
         const auto doc = qa::relativeBox(window, app.markdown_);
         const auto paste = qa::relativeBox(window, app.paste_);
         const auto copy = qa::relativeBox(window, app.copy_);
         CHECK(doc.top == app.imageBox_.top && doc.bottom == app.imageBox_.bottom);
-        CHECK(paste.bottom < doc.top && copy.right < paste.left && paste.top == copy.top);
+        CHECK(paste.top > doc.bottom && copy.right < paste.left && paste.top == copy.top);
         CHECK(IsWindowVisible(app.tree_.window) && IsWindowVisible(app.addGroup_));
         CHECK(qa::relativeBox(window, app.options_).top > qa::relativeBox(window, app.tree_.window).bottom);
         CHECK(app.featuredCount_ == 0 && app.visible_.front().id == 1);
@@ -1245,6 +1313,7 @@ struct AppTests {
 
         for (const int dpi : {96, 120, 144, 192}) {
             view(nullptr, 884, 505, dpi);
+            pocketChecks();
             const auto wide = app.rail_.right;
             const auto card = app.card_;
             const auto top = app.listBox_.top;
@@ -1255,7 +1324,7 @@ struct AppTests {
             app.historyViewport_.rowOffset = 7;
             app.historyViewport_.wheelRemainder = 13;
             railPointer(app.list_);
-            CHECK(!app.railOpen_ && app.rail_.right == app.u(66) && app.current() == 2);
+            CHECK(!app.railOpen_ && app.rail_.right == app.u(65) && app.current() == 2);
             CHECK(!IsWindowVisible(app.tree_.window) && !IsWindowVisible(app.addGroup_));
             CHECK(EqualRect(&card, &app.card_) && app.listBox_.top == top);
             const auto compactList = qa::relativeBox(window, app.list_);
@@ -1263,10 +1332,10 @@ struct AppTests {
             checkNavigationCorners(app.favorites_, ODS_FOCUS | ODS_NOFOCUSRECT, brand::bayNavigation);
             qa::checkBounds(window);
             railPointer(app.favorites_);
-            CHECK(app.railOpen_ && app.rail_.right == wide && wide > app.u(66));
+            CHECK(app.railOpen_ && app.rail_.right == wide && wide > app.u(65));
             const auto wideList = qa::relativeBox(window, app.list_);
             CHECK(EqualRect(&wideList, &fixedList) && EqualRect(&fixedSearch, &app.searchBox_));
-            CHECK(fixedList.left < app.rail_.right && fixedList.left == app.u(66) + app.u(9));
+            CHECK(fixedList.left < app.rail_.right && fixedList.left == app.u(65) + app.u(13));
             CHECK(IsWindowVisible(app.tree_.window) && IsWindowVisible(app.addGroup_));
             CHECK(app.historyViewport_.rowOffset == 7 && app.historyViewport_.wheelRemainder == 13);
             app.alignHistory();
@@ -1293,7 +1362,7 @@ struct AppTests {
         CHECK(!app.railOpen_);
         railPointer(app.favorites_);
 
-        // Exercise both sides of the icon-only breakpoint and the empty / multi-select states.
+        // Exercise compact and regular layouts and empty / multi-select states.
         for (const int width : {665, 780, 812, 884, 980, 1142}) {
             view(nullptr, width, 505, 120);
             app.status(L"已复制。");

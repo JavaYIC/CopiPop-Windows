@@ -47,7 +47,7 @@ inline void paintBadge(HDC dc, const RECT& bounds, const Badge& badge, bool sele
     const int size = width < height ? width : height;
     if (size <= 0) return;
     const auto surface = selected ? brand::panel : badge.background;
-    ui::rounded(dc, bounds, MulDiv(size, 20, 35), surface, surface);
+    ui::drawFace(dc, bounds, size, surface, surface);
     const auto scale = [size](int px) { return MulDiv(size, px, 35); };
     const int side = scale(badge.mark == BadgeMark::CopiPop ? 31 : 21);
     const int x = bounds.left + (width - side) / 2;
