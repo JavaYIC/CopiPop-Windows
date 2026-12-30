@@ -40,7 +40,7 @@ inline void checkDuskIcons() {
         const RECT bounds{2,2,size+2,size+2};
         ui::drawIcon(surface.dc, ui::Icon::History, bounds, size, brand::selectedInk, brand::gold);
         const auto first = surface.matching(bounds, brand::panel);
-        for (int i = 0; i <= static_cast<int>(ui::Icon::Close); ++i) {
+        for (int i = 0; i <= static_cast<int>(ui::Icon::Inbox); ++i) {
             ui::fill(surface.dc, bounds, brand::panel);
             ui::drawIcon(surface.dc, static_cast<ui::Icon>(i), bounds, size);
             const int paper = surface.matching(bounds, brand::panel);
@@ -52,6 +52,17 @@ inline void checkDuskIcons() {
         ui::drawIcon(surface.dc, ui::Icon::History, bounds, size, brand::selectedInk, brand::gold);
         CHECK(surface.matching(bounds, brand::panel) == first);
         if (size >= 20) CHECK(surface.matching(bounds, brand::gold) > 0);
+    }
+    for (int size : {36,48,60,72,96,144}) {
+        TestSurface s(size+4,size+4);
+        const RECT rect{2,2,size+2,size+2};
+        ui::fill(s.dc,rect,brand::selected);
+        ui::drawIcon(s.dc,ui::Icon::PocketCat,rect,size,brand::ink,brand::accent);
+        CHECK(s.matching(rect,brand::blueKey) > size*size/30);
+        CHECK(s.matching(rect,brand::panel) > size*size/8);
+        CHECK(s.matching(rect,brand::apricot) > 0);
+        CHECK(s.matching({0,0,size+4,size+4},brand::panel) -
+              s.matching(rect,brand::panel) == 8*size + 16);
     }
 }
 
