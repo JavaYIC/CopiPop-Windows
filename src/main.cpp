@@ -21,6 +21,7 @@
 #include "dusk_icons.h"
 #include "favorites.h"
 #include "group_tree.h"
+#include "group_scroll.h"
 #include "history_writer.h"
 #include "clipboard_monitor.h"
 #include "list_scroll.h"
@@ -516,6 +517,7 @@ private:
     bool expanded_ = false, favoritesOnly_ = false;
     std::optional<FavoriteView> lastFavorites_;
     GroupTree tree_;
+    GroupScroll groupScroll_;
     HWND addGroup_ = nullptr;
     HWND railHost_ = nullptr;
     RailMotion railMotion_;
@@ -850,7 +852,31 @@ LRESULT CALLBACK App::railProc(HWND rail, UINT message, WPARAM wParam, LPARAM lP
     const HWND owner = GetParent(rail);
     auto* app = reinterpret_cast<App*>(GetWindowLongPtrW(owner, GWLP_USERDATA));
     if (!app) return DefWindowProcW(rail, message, wParam, lParam);
+    auto& scroll = app->groupScroll_;
     switch (message) {
+    case WM_LBUTTONDOWN:
+    case WM_LBUTTONDBLCLK:
+        if (app->favoritesOnly_ && app->railOpen_ && !app->railMotion_.running() &&
+            scroll.press({GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)})) {
+            app->cancelRailTimer();
+            return 0;
+        }
+        break;
+    case WM_MOUSEMOVE:
+        scroll.move({GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)});
+        break;
+    case WM_MOUSELEAVE:
+        scroll.leave();
+        break;
+    case WM_LBUTTONUP:
+    case WM_CAPTURECHANGED:
+    case WM_CANCELMODE:
+        if (scroll.dragging()) {
+            scroll.finish();
+            app->scheduleRail(app->pointerOnRail());
+            return 0;
+        }
+        break;
     case WM_DRAWITEM:
     case WM_COMMAND:
     case WM_NOTIFY:
@@ -904,8 +930,14 @@ void App::layoutRail() {
     const int settingsPad = (pocket_.strip - pocket_.settingsHeight) / 2;
     place(options_, settingsPad, footerTop_ + u(4), width - 2 * settingsPad, pocket_.settingsHeight);
     place(addGroup_, pocket_.openWidth - groupPad - u(32), groupTop_ + u(4), u(32), u(32), details && favoritesOnly_);
-    place(tree_.window, groupPad, treeTop, pocket_.openWidth - 2 * groupPad,
-          footerTop_ - treeTop - u(5), details && favoritesOnly_);
+    const int treeWidth = pocket_.openWidth - groupPad;
+    const int treeHeight = (std::max)(1, footerTop_ - treeTop - u(5));
+    if (!details || !favoritesOnly_) {
+        groupScroll_.finish();
+        groupScroll_.leave();
+    }
+    groupScroll_.layout(tree_.window, groupPad, treeTop, treeWidth, treeHeight, dpi_);
+    place(tree_.window, groupPad, treeTop, treeWidth, treeHeight, details && favoritesOnly_);
     for (size_t i = 0; i < typeButtons_.size(); ++i) {
         const int y = treeTop + static_cast<int>(i) * typeHeight;
         place(typeButtons_[i], groupPad, y, pocket_.openWidth - 2 * groupPad, typeHeight - u(2),
@@ -953,6 +985,14 @@ void App::drawRail(HDC dc) {
     const int brandY = pocket_.navTop / 2;
     DrawIconEx(dc, (pocket_.strip - u(30)) / 2, brandY - u(15), icon_, u(30), u(30), 0, nullptr, DI_NORMAL);
     if (!railOpen_ && !railMotion_.running()) return;
+    if (favoritesOnly_) {
+        const auto thumb = groupScroll_.thumb();
+        if (!IsRectEmpty(&thumb)) {
+            const auto color = railTint(groupScroll_.dragging() ? selectedInk :
+                                        groupScroll_.hot() ? iconInk : outline);
+            ui::drawFace(dc, thumb, thumb.right - thumb.left, color, color);
+        }
+    }
     drawText(dc, pocket_.openWidth < u(190) ? strong_ : wordmark_, railTint(ink), L"CopiPop",
              RECT{pocket_.strip / 2 + u(27), 0, pocket_.openWidth - u(8), 2 * brandY});
     const int x = u(pocket_.openWidth < u(175) ? 9 : 14);
@@ -1080,7 +1120,7 @@ bool App::railControl(HWND control) const {
 }
 
 void App::trackRail(const MSG& message) {
-    if (expanded_ || groupDrag_) return;
+    if (expanded_ || groupDrag_ || groupScroll_.dragging()) return;
     switch (message.message) {
     case WM_MOUSEMOVE:
     case WM_NCMOUSEMOVE: {
@@ -1120,7 +1160,7 @@ void App::cancelRailTimer() {
 
 void App::scheduleRail(bool inside) {
     // Start once per boundary crossing. Moving between children must not restart the delay.
-    if (inside == railOpen_ || expanded_ || groupDrag_ || railKeyboard_) cancelRailTimer();
+    if (inside == railOpen_ || expanded_ || groupDrag_ || groupScroll_.dragging() || railKeyboard_) cancelRailTimer();
     else if (!railPending_) {
         const UINT delay = railMotion_.running() ? 45 : (inside ? 95 : 165);
         railPending_ = SetTimer(window_, railTimer, delay, nullptr) != 0;
@@ -1947,13 +1987,18 @@ void App::refreshTree() {
 LRESULT App::treeNotify(const NMHDR& header) {
     if (header.code == NM_CUSTOMDRAW) {
         const auto& paint = reinterpret_cast<const NMTVCUSTOMDRAW&>(header).nmcd;
-        if (paint.dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
+        if (paint.dwDrawStage == CDDS_PREPAINT) {
+            groupScroll_.sync();
+            return CDRF_NOTIFYITEMDRAW;
+        }
         if (paint.dwDrawStage != CDDS_ITEMPREPAINT) return CDRF_DODEFAULT;
         const auto node = reinterpret_cast<HTREEITEM>(paint.dwItemSpec);
         const auto* row = tree_.row(node);
         if (!row) return CDRF_DODEFAULT;
         RECT area{}, label{};
         GetClientRect(tree_.window, &area);
+        if (groupScroll_.contentWidth())
+            area.right = (std::min<int>)(area.right, groupScroll_.contentWidth());
         if (!TreeView_GetItemRect(tree_.window, node, &label, TRUE)) return CDRF_DODEFAULT;
         area.top = label.top + u(2);
         area.bottom = label.bottom - u(2);
@@ -1977,10 +2022,7 @@ LRESULT App::treeNotify(const NMHDR& header) {
         }
         const bool nested = TreeView_GetParent(tree_.window, node) != nullptr;
         const bool compact = nested || area.right - x < u(122);
-        if (nested && !TreeView_GetChild(tree_.window, node) && !active && !drop) {
-            const int guide = x - indent + u(4);
-            fill(dc, RECT{guide,label.top,guide+(std::max)(1,u(1)),label.bottom}, railTint(bayRule));
-        } else if (!compact) {
+        if (!compact) {
             const auto symbol = row->key.empty() ? ui::Icon::Favorite :
                 row->key == GroupTree::rootOnly ? ui::Icon::Unfiled :
                 row->label.find(L"快捷键") != std::wstring::npos ? ui::Icon::Keyboard : ui::Icon::Folder;
@@ -3843,11 +3885,20 @@ int App::nextMessage(MSG& message) {
 bool App::handleInput(const MSG& message) {
     if (busy_ || !IsWindowVisible(window_)) return false;
     trackRail(message);
-    if (message.message == WM_MOUSEWHEEL && message.hwnd != list_ &&
-        (message.hwnd == window_ || IsChild(window_, message.hwnd)) &&
-        WindowFromPoint(POINT{GET_X_LPARAM(message.lParam), GET_Y_LPARAM(message.lParam)}) == list_) {
-        SendMessageW(list_, message.message, message.wParam, message.lParam);
-        return true;
+    if (message.message == WM_MOUSEWHEEL &&
+        (message.hwnd == window_ || IsChild(window_, message.hwnd))) {
+        POINT point{GET_X_LPARAM(message.lParam), GET_Y_LPARAM(message.lParam)};
+        const auto target = WindowFromPoint(point);
+        if (target == tree_.window || target == railHost_) {
+            ScreenToClient(railHost_, &point);
+            if (message.hwnd != tree_.window && (target == tree_.window || groupScroll_.hit(point))) {
+                SendMessageW(tree_.window, message.message, message.wParam, message.lParam);
+                return true;
+            }
+        } else if (target == list_ && message.hwnd != list_) {
+            SendMessageW(list_, message.message, message.wParam, message.lParam);
+            return true;
+        }
     }
     if (message.message != WM_KEYDOWN && message.message != WM_SYSKEYDOWN) return false;
     const auto key = message.wParam;

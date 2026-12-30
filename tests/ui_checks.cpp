@@ -644,6 +644,121 @@ struct AppTests {
         CHECK(app.current() == 4 && !app.image_ && !app.imageId_);
     }
 
+    void groupScrollChecks() {
+        command(favoritesId);
+        railPointer(app.favorites_);
+        auto& scroll = app.groupScroll_;
+        const HWND tree = app.tree_.window;
+        CHECK(IsWindowVisible(tree));
+        const auto shortBar = scroll.thumb();
+        CHECK(IsRectEmpty(&shortBar));
+        for (int i = 0; i < 36; ++i) {
+            const auto sub = L"子分类" + std::to_wstring(100 + i);
+            CHECK(std::filesystem::create_directories(app.store_.favoritesFolder() / L"测试" / sub));
+        }
+        CHECK(app.syncNotes(true));
+        app.folder_.clear();
+        app.rebuildList();
+        app.refreshTree();
+        CHECK(TreeView_GetCount(tree) >= 39);
+        const auto all = TreeView_GetRoot(tree);
+        const auto parent = TreeView_GetNextSibling(tree, TreeView_GetNextSibling(tree, all));
+        CHECK(parent && TreeView_GetChild(tree, parent));
+        const auto selectedGroup = TreeView_GetSelection(tree);
+        const auto selectedClip = app.current();
+        const auto at = [&](UINT event, LONG x, LONG y) {
+            SendMessageW(app.railHost_, event, event == WM_MOUSEMOVE ? 0 : MK_LBUTTON, MAKELPARAM(x, y));
+        };
+        for (int dpi : {96, 120, 144, 192}) {
+            view(nullptr, 910, 565, dpi);
+            railPointer(app.favorites_);
+            SendMessageW(tree, WM_VSCROLL, SB_TOP, 0);
+            qa::pump();
+            const auto lane = scroll.lane();
+            const auto bar = scroll.thumb();
+            const int mid = (bar.left + bar.right) / 2;
+            CHECK(bar.right - bar.left == app.u(7) && bar.top == lane.top + app.u(4));
+            CHECK(lane.right - lane.left >= app.u(16));
+            // The native scrollbar still tracks all input, but lies outside
+            // the clipped child and leaves room for the parent's custom bar.
+            RECT client{}, clip{};
+            GetClientRect(tree, &client);
+            auto region = CreateRectRgn(0, 0, 0, 0);
+            CHECK(region && GetWindowRgn(tree, region) == SIMPLEREGION);
+            GetRgnBox(region, &clip);
+            DeleteObject(region);
+            CHECK(clip.right <= client.right && clip.right == scroll.contentWidth());
+            CHECK(qa::relativeBox(app.railHost_, tree).left + clip.right == lane.left);
+            qa::TestSurface frame(app.rail_.right, app.rail_.bottom);
+            app.drawRail(frame.dc);
+            CHECK(GetPixel(frame.dc, mid, bar.top + app.u(8)) == brand::outline);
+            CHECK(GetPixel(frame.dc, mid, bar.bottom + app.u(8)) == brand::bayRail);
+
+            const auto leaf = TreeView_GetChild(tree, parent);
+            RECT label{};
+            CHECK(TreeView_GetItemRect(tree, leaf, &label, TRUE));
+            NMTVCUSTOMDRAW paint{};
+            paint.nmcd.hdr.hwndFrom = tree;
+            paint.nmcd.hdr.code = NM_CUSTOMDRAW;
+            paint.nmcd.dwDrawStage = CDDS_ITEMPREPAINT;
+            paint.nmcd.hdc = frame.dc;
+            paint.nmcd.dwItemSpec = reinterpret_cast<DWORD_PTR>(leaf);
+            CHECK(app.treeNotify(paint.nmcd.hdr) == CDRF_SKIPDEFAULT);
+            const int guide = label.left - TreeView_GetIndent(tree) + app.u(4);
+            CHECK(GetPixel(frame.dc, guide, (label.top + label.bottom) / 2) == brand::bayRail);
+
+            const auto previous = TreeView_GetFirstVisible(tree);
+            SendMessageW(tree, WM_VSCROLL, SB_LINEDOWN, 0);
+            CHECK(TreeView_GetFirstVisible(tree) != previous && scroll.thumb().top > bar.top);
+            SendMessageW(tree, WM_VSCROLL, SB_TOP, 0);
+            const auto listTop = SendMessageW(app.list_, LB_GETTOPINDEX, 0, 0);
+            MSG wheel{app.list_, WM_MOUSEWHEEL, MAKEWPARAM(0, -WHEEL_DELTA)};
+            wheel.pt = {mid, bar.top + app.u(8)};
+            CHECK(ClientToScreen(app.railHost_, &wheel.pt));
+            wheel.lParam = MAKELPARAM(wheel.pt.x, wheel.pt.y);
+            qa::cursorTarget = app.railHost_;
+            const bool handled = app.handleInput(wheel);
+            qa::cursorTarget = nullptr;
+            CHECK(handled && SendMessageW(app.list_, LB_GETTOPINDEX, 0, 0) == listTop);
+            UINT lines = 0;
+            if (SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &lines, 0) && lines)
+                CHECK(TreeView_GetFirstVisible(tree) != previous);
+            SendMessageW(tree, WM_VSCROLL, SB_TOP, 0);
+            at(WM_MOUSEMOVE, mid, bar.top + app.u(4));
+            const auto hover = scroll.thumb();
+            CHECK(hover.right - hover.left == app.u(8));
+            at(WM_LBUTTONDOWN, lane.left + 1, bar.top + app.u(4));
+            CHECK(scroll.dragging() && GetCapture() == app.railHost_);
+            at(WM_MOUSEMOVE, lane.right + 80, lane.bottom + 10);
+            CHECK(scroll.thumb().bottom == lane.bottom - app.u(4));
+            at(WM_LBUTTONUP, lane.right + 80, lane.bottom + 10);
+            CHECK(!scroll.dragging() && !GetCapture());
+            CHECK(TreeView_GetSelection(tree) == selectedGroup && app.current() == selectedClip);
+            CHECK(scroll.thumb().bottom == lane.bottom - app.u(4));
+            app.cancelRailTimer();
+            at(WM_LBUTTONDOWN, mid, lane.top + 1);
+            CHECK(TreeView_GetFirstVisible(tree) == all);
+            SendMessageW(app.railHost_, WM_CANCELMODE, 0, 0);
+            CHECK(!GetCapture() && !scroll.dragging());
+            SendMessageW(app.railHost_, WM_MOUSELEAVE, 0, 0);
+            app.cancelRailTimer();
+        }
+        view(nullptr);
+        railPointer(app.favorites_);
+        SetFocus(tree);
+        SendMessageW(tree, WM_KEYDOWN, VK_END, 0);
+        CHECK(TreeView_GetSelection(tree) != all && scroll.thumb().top > scroll.lane().top + app.u(4));
+        SendMessageW(tree, WM_KEYDOWN, VK_HOME, 0);
+        CHECK(TreeView_GetSelection(tree) == all && TreeView_GetFirstVisible(tree) == all);
+        CHECK(TreeView_Expand(tree, parent, TVE_COLLAPSE));
+        qa::pump();
+        const auto collapsed = scroll.thumb();
+        CHECK(IsRectEmpty(&collapsed));
+        CHECK(TreeView_Expand(tree, parent, TVE_EXPAND));
+        const auto restored = scroll.thumb();
+        CHECK(!IsRectEmpty(&restored));
+    }
+
     void selectionPaintChecks() {
         ShowWindow(window, SW_SHOWNORMAL);
         const auto now = std::time(nullptr);
@@ -2104,7 +2219,9 @@ void uiTests(const fs::path& root, const fs::path& snapshots) {
         CHECK(app.open());
         const auto window = app.create(instance);
         CHECK(window);
-        clipnest::AppTests{app, snapshots, window}.selectionPaintChecks();
+        clipnest::AppTests favorites{app, snapshots, window};
+        favorites.selectionPaintChecks();
+        favorites.groupScrollChecks();
         DestroyWindow(window);
         CHECK(UnregisterClassW(clipnest::windowClass, instance));
         pump();
