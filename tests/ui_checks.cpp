@@ -1,6 +1,7 @@
 #include "test_support.h"
 #include "../src/clipboard.h"
 #include <commctrl.h>
+#include <commdlg.h>
 #include <richedit.h>
 #include <ole2.h>
 #include <shellapi.h>
@@ -81,6 +82,8 @@ static bool testKeys(HWND window, DWORD written) {
 #undef GetAsyncKeyState
 #undef GetClipboardSequenceNumber
 #undef GetForegroundWindow
+
+#include "dusk_checks.h"
 
 namespace qa {
 static void pump() {
@@ -535,17 +538,17 @@ struct AppTests {
         const auto original = SelectObject(dc, bitmap);
         const RECT labelArea{0,0,220,60};
         FillRect(dc, &labelArea, static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH)));
-        app.drawSearchLabel(dc, app.font_, RGB(0,0,0), L"reName", labelArea);
+        app.drawSearchLabel(dc, app.font_, brand::ink, L"reName", labelArea);
         int marked = 0;
         for (int y = 0; y < 60; y += 2) for (int x = 0; x < 100; x += 2)
-            if (GetPixel(dc, x, y) == RGB(255,233,154)) ++marked;
+            if (GetPixel(dc, x, y) == brand::searchHit) ++marked;
         SelectObject(dc, original);
         DeleteObject(bitmap);
         DeleteDC(dc);
         CHECK(marked > 5);
         CHARFORMAT2W color{sizeof(color)};
         SendMessageW(app.markdown_, EM_GETCHARFORMAT, SCF_SELECTION, reinterpret_cast<LPARAM>(&color));
-        CHECK(color.crBackColor == RGB(255,233,154));
+        CHECK(color.crBackColor == brand::searchHit);
         CHECK(key(VK_F3) && pages.ordinal() == 2 && selectedMatch() == L"nEEdle");
         SendMessageW(app.textNext_, BM_CLICK, 0, 0);
         CHECK(pages.ordinal() == 3 && pages.page() == 1 && selectedMatch() == L"NEEDLE");
@@ -1034,7 +1037,7 @@ struct AppTests {
         const auto pixel = [&](int x, int y) { return GetPixel(item.hDC, x, y); };
         const bool focus = (state & ODS_FOCUS) && !(state & ODS_NOFOCUSRECT);
         CHECK(pixel(0, 0) == brand::bayRail && pixel(w/2, 0) == face);
-        CHECK(pixel(w/2, app.u(2)) == (focus ? brand::panel : face));
+        CHECK(pixel(w/2, app.u(2)) == (focus ? brand::selectedInk : face));
         CHECK(pixel(w/2, app.u(2)+1) == face);
         const int radius = (app.u(18) + 1) / 2;
         std::set<COLORREF> shades;
@@ -1045,8 +1048,11 @@ struct AppTests {
                 const auto p = pixel(x, y);
                 mirrored &= p == pixel(y, x) && p == pixel(w-1-x, y) &&
                             p == pixel(x, h-1-y) && p == pixel(w-1-x, h-1-y);
-                monotone &= GetRValue(p) <= GetRValue(last) && GetRValue(p) >= GetRValue(face);
-                if (p != face && p != brand::bayRail && p != brand::panel) shades.insert(p);
+                // Coverage must approach the face monotonically on either a light or dark rail.
+                const int before = GetRValue(last) - GetRValue(face);
+                const int after = GetRValue(p) - GetRValue(face);
+                monotone &= std::abs(after) <= std::abs(before) && before * after >= 0;
+                if (p != face && p != brand::bayRail && p != brand::selectedInk) shades.insert(p);
                 last = p;
             }
         }
@@ -1182,7 +1188,7 @@ struct AppTests {
         CHECK(ChildWindowFromPointEx(window, covered, CWP_SKIPINVISIBLE) == app.list_);
         railPointer(app.history_);
         checkNavigationCorners(app.history_, 0, brand::bayNavigation);
-        checkNavigationCorners(app.history_, ODS_SELECTED, brand::selectedInk);
+        checkNavigationCorners(app.history_, ODS_SELECTED, brand::tabTrack);
         CHECK(app.imageBox_.right - app.imageBox_.left == 547);
         CHECK(app.imageBox_.bottom - app.imageBox_.top >= 487);
         // Paint only the sampled pixel into a private DC, independent of screen visibility.
@@ -1197,10 +1203,10 @@ struct AppTests {
                 SendMessageW(app.railHost_, WM_PRINTCLIENT, reinterpret_cast<WPARAM>(dc), PRF_CLIENT);
             return GetPixel(dc, x, y);
         };
-        CHECK(pixel(4, 70) == RGB(237,244,253));
-        CHECK(pixel(210, 70) == RGB(255,255,255));
-        CHECK(pixel(528, 70) == RGB(243,246,251));
-        CHECK(pixel(545, 70) == RGB(255,255,255));
+        CHECK(pixel(4, 70) == RGB(28,29,43));
+        CHECK(pixel(210, 70) == RGB(34,35,49));
+        CHECK(pixel(528, 70) == RGB(25,26,38));
+        CHECK(pixel(545, 70) == RGB(34,35,49));
         SelectObject(dc, original);
         DeleteObject(sample);
         DeleteDC(dc);
@@ -1414,6 +1420,7 @@ struct AppTests {
         qa::choice = settingsId;
         qa::exerciseDialog(window, [&] { command(moreId); }, [&](HWND form) {
             qa::checkBounds(form);
+            qa::checkDuskSettings(form);
             qa::exerciseDialog(form, [&]{ click(form,322); }, [&](HWND privacy) {
                 CHECK(IsDlgButtonChecked(privacy,352));
                 click(privacy,352);
@@ -1705,6 +1712,13 @@ struct AppTests {
         for (const auto word : {L"快捷键", L"Ctrl+F", L"查找", L"编辑笔记", L"{括号}", L"\\rtf1", L"标签"})
             CHECK(text.find(word) != std::wstring::npos);
         CHECK(text.find(L"**") == std::wstring::npos);
+        FINDTEXTEXW chord{{0,-1}, L"Ctrl+F", {}};
+        CHECK(SendMessageW(preview, EM_FINDTEXTEXW, FR_DOWN, reinterpret_cast<LPARAM>(&chord)) >= 0);
+        SendMessageW(preview, EM_EXSETSEL, 0, reinterpret_cast<LPARAM>(&chord.chrgText));
+        CHARFORMAT2W format{sizeof(format)};
+        SendMessageW(preview, EM_GETCHARFORMAT, SCF_SELECTION, reinterpret_cast<LPARAM>(&format));
+        CHECK(format.crTextColor == brand::blueKeyInk && format.crBackColor == brand::blueKey);
+        SendMessageW(preview, EM_SETSEL, 0, 0);
         if (!shots.empty()) qa::snapshot(window, shots, L"table");
         // The display-only keycap padding must not become part of a chord.
         const std::wstring keys = L"| 模式或按键 | 操作说明 |\n|---|---|\n"
@@ -1896,6 +1910,7 @@ struct AppTests {
 
 namespace qa {
 void uiTests(const fs::path& root, const fs::path& snapshots) {
+    checkDuskIcons();
     const auto instance = GetModuleHandleW(nullptr);
     {
         clipnest::App app(root / L"capture");

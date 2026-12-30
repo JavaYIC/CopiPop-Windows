@@ -1,18 +1,20 @@
 #pragma once
 
 #include "model.h"
+#include "dusk_icons.h"
 #include <windows.h>
 #include <string_view>
 
 namespace clipnest::sea {
 
-enum class BadgeMark : unsigned char { Glyph, CopiPop, Edge, Windows };
+enum class BadgeMark : unsigned char { Glyph, CopiPop, Edge, Windows, Vector };
 
 struct Badge {
     COLORREF background, foreground;
     const wchar_t* glyph;
     bool icon; // Segoe MDL2 Assets; otherwise use the regular text face.
     BadgeMark mark = BadgeMark::Glyph;
+    ui::Icon symbol = ui::Icon::Markdown;
 };
 
 inline Badge noteBadge(const Clip& clip) {
@@ -36,23 +38,23 @@ inline Badge noteBadge(const Clip& clip) {
         }
         return false;
     };
-    constexpr auto blue = RGB(228,238,255), ink = RGB(45,97,221);
-    constexpr auto mint = RGB(221,244,238), teal = RGB(5,136,112);
-    constexpr auto lilac = RGB(240,234,255), purple = RGB(116,72,221);
-    if (app(L"copipop")) return {RGB(235,242,248), RGB(22,54,91), L"P", false, BadgeMark::CopiPop};
-    if (app(L"edge")) return {RGB(231,244,251), RGB(8,126,189), L"\uE774", true, BadgeMark::Edge};
-    if (has(L"轨迹球") || has(L"鼠标")) return {RGB(249,239,232), RGB(173,101,66), L"\uE962", true};
+    using brand::hex;
+    constexpr auto blue = brand::blueKey, mint = brand::mintKey, lilac = brand::violetKey;
+    if (app(L"copipop")) return {brand::fieldSurface, brand::iconInk, L"P", false, BadgeMark::CopiPop};
+    if (app(L"edge")) return {blue, hex(0x6EBFFF), L"\uE774", true, BadgeMark::Edge};
+    if (has(L"轨迹球") || has(L"鼠标")) return {hex(0x493841), brand::gold, L"\uE962", true};
     if (has(L"墨奇码") || has(L"输入法") || has(L"字根") || has(L"翻译"))
-        return {RGB(240,237,252), RGB(86,81,161), L"\uE8C1", true};
-    if (app(L"windows")) return {blue, RGB(21,120,215), L"\uE737", true, BadgeMark::Windows};
-    if (has(L"tourbox") || has(L"手柄")) return {lilac, purple, L"\uE7FC", true};
-    if (has(L"premiere")) return {lilac, purple, L"Pr", false};
-    if (has(L"after effects")) return {RGB(232,234,255), RGB(74,84,218), L"Ae", false};
-    if (has(L"photoshop")) return {blue, RGB(17,115,167), L"Ps", false};
-    if (app(L"vscode") || app(L"vs code")) return {blue, RGB(17,108,190), L"<>", false};
-    if (app(L"vial") || has(L"切层")) return {mint, RGB(18,133,126), L"\uE8CB", true};
-    if (has(L"快捷键") || has(L"键盘")) return {mint, teal, L"\uE765", true};
-    return {blue, ink, L"\uE8A5", true};
+        return {lilac, brand::violetKeyInk, L"\uE8C1", true};
+    if (app(L"windows")) return {blue, hex(0x8AC9FF), L"\uE737", true, BadgeMark::Windows};
+    if (has(L"tourbox") || has(L"手柄")) return {lilac, brand::iconDetail, L"\uE7FC", true};
+    if (has(L"premiere")) return {lilac, brand::violetKeyInk, L"Pr", false};
+    if (has(L"after effects")) return {brand::bayGroup, brand::iconDetail, L"Ae", false};
+    if (has(L"photoshop")) return {blue, brand::blueKeyInk, L"Ps", false};
+    if (app(L"vscode") || app(L"vs code")) return {blue, brand::blueKeyInk, L"<>", false};
+    if (app(L"vial") || has(L"切层")) return {mint, brand::mintKeyInk, L"\uE8CB", true};
+    if (has(L"快捷键") || has(L"键盘"))
+        return {mint, brand::mintKeyInk, L"", true, BadgeMark::Vector, ui::Icon::Keyboard};
+    return {brand::bayGroup, brand::iconInk, L"", true, BadgeMark::Vector, ui::Icon::Markdown};
 }
 
 inline std::wstring subtitle(const Clip& clip) {

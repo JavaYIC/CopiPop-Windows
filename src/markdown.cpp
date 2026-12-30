@@ -1,4 +1,5 @@
 #include "markdown.h"
+#include "controls.h"
 #include "search.h"
 #include "shortcut_labels.h"
 #include "shortcut_paint.h"
@@ -14,17 +15,32 @@
 namespace clipnest {
 namespace {
 
+// Preserve the indexes used by the renderer. The keycap compositor reads the
+// same palette, so tabular text and its rounded highlights always agree.
+const std::string& previewHeader() {
+    static const auto header = [] {
+        constexpr COLORREF colors[] = {
+            brand::ink, brand::accent, brand::muted, brand::fieldSurface,
+            brand::stripe, brand::background, brand::panel, brand::bayGroup,
+            brand::mintKey, brand::mintKeyInk, brand::muted,
+            brand::blueKey, brand::blueKeyInk, brand::violetKey, brand::violetKeyInk, brand::searchHit
+        };
+        std::string text = R"({\rtf1\ansi\deff0\uc1{\fonttbl{\f0 Microsoft YaHei UI;}{\f1 Consolas;}}{\colortbl;)";
+        for (const auto c : colors) {
+            text += "\\red" + std::to_string(GetRValue(c)) + "\\green" + std::to_string(GetGValue(c)) +
+                    "\\blue" + std::to_string(GetBValue(c)) + ";";
+        }
+        return text + R"(}\pard\sa100\f0\fs23\cf1 )";
+    }();
+    return header;
+}
+
 // Only emit our own RTF controls. Never load images, follow links or pass raw
 // clipboard strings (including HTML and RTF) to the rich edit parser.
 struct Renderer {
     explicit Renderer(int width) : textWidth(width) {}
 
-    std::string rtf = R"({\rtf1\ansi\deff0\uc1{\fonttbl{\f0 Microsoft YaHei UI;}{\f1 Consolas;}})"
-        R"({\colortbl;\red27\green40\blue62;\red32\green95\blue197;\red88\green106\blue129;\red227\green233\blue244;)"
-        R"(\red249\green251\blue254;\red240\green245\blue251;\red255\green255\blue255;\red238\green243\blue251;)"
-        R"(\red229\green244\blue242;\red36\green105\blue97;\red88\green106\blue129;)"
-        R"(\red231\green242\blue255;\red39\green93\blue150;\red233\green237\blue255;\red70\green89\blue158;\red255\green233\blue154;})"
-        R"(\pard\sa100\f0\fs23\cf1 )";
+    std::string rtf = previewHeader();
     struct List { bool numbered; unsigned next; };
     std::vector<List> lists;
     int textWidth;
@@ -283,6 +299,7 @@ HWND createMarkdownPreview(HWND parent, COLORREF background) {
     HWND view = CreateWindowExW(0, MSFTEDIT_CLASS, L"", WS_CHILD | WS_TABSTOP | WS_VSCROLL |
         ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | ES_NOHIDESEL, 0, 0, 0, 0, parent, nullptr, GetModuleHandleW(nullptr), nullptr);
     if (view) {
+        ui::themeScrollbars(view);
         SetWindowSubclass(view, keys::paintKeycaps, 1, 0);
         SendMessageW(view, EM_SETBKGNDCOLOR, 0, background);
         SendMessageW(view, EM_EXLIMITTEXT, 0, 1024 * 1024);

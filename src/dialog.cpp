@@ -1,5 +1,6 @@
 #include "controls.h"
 #include "dialog.h"
+#include "dusk_icons.h"
 #include "favorites.h"
 #include "markdown.h"
 
@@ -9,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <memory>
+#include <optional>
 #include <ctime>
 
 namespace clipnest {
@@ -137,20 +139,127 @@ void drawFields(const Editor& e, HDC dc) {
     }
 }
 
+std::optional<ui::Icon> actionIcon(const DRAWITEMSTRUCT& item) {
+    switch (item.CtlID) {
+    case 321: return ui::Icon::Restore;
+    case 322: return ui::Icon::Privacy;
+    case IDCANCEL: return ui::Icon::Cancel;
+    case IDOK:
+        return GetDlgItem(GetParent(item.hwndItem), 331) ? ui::Icon::Restore : ui::Icon::Save;
+    default: return std::nullopt;
+    }
+}
+
 void drawButton(const DRAWITEMSTRUCT& item, HFONT font, int dpi) {
+    const auto u = [dpi](int n) { return MulDiv(n, dpi, 96); };
     const bool primary = item.CtlID == IDOK;
     const bool pressed = item.itemState & ODS_SELECTED;
+    const bool disabled = item.itemState & ODS_DISABLED;
+    const bool quiet = item.CtlID >= boldId && item.CtlID <= linkId;
     TRACKMOUSEEVENT mouse{sizeof mouse, TME_QUERY, item.hwndItem};
     const bool hover = TrackMouseEvent(&mouse) && (mouse.dwFlags & TME_LEAVE);
-    const auto color = primary ? (pressed ? brand::selectedInk : hover ? brand::accentHover : brand::accent) :
-        pressed ? brand::tabTrack : hover ? brand::hoverSurface : brand::panel;
-    const bool quiet = item.CtlID >= boldId && item.CtlID <= linkId;
-    const auto d = MulDiv(brand::buttonDiameter, dpi, 96);
-    ui::rounded(item.hDC, item.rcItem, d, color, primary || quiet ? color : brand::line);
-    ui::drawText(item.hDC, font, primary ? brand::panel : brand::ink, textOf(item.hwndItem), item.rcItem,
-                 DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
+    const auto color = disabled ? brand::fieldSurface :
+        primary ? (pressed ? brand::accentPressed : hover ? brand::accentHover : brand::accent) :
+        pressed ? brand::tabTrack : hover ? brand::hoverSurface : quiet ? brand::panel : brand::background;
+    const auto label = disabled ? brand::muted : primary ? brand::onAccent : brand::ink;
+    const auto edge = primary || quiet ? color : hover && !disabled ? brand::outline : brand::line;
+    const auto d = u(brand::buttonDiameter);
+    ui::fill(item.hDC, item.rcItem, brand::panel);
+    ui::drawFace(item.hDC, item.rcItem, d, color, edge);
+    auto area = item.rcItem;
+    const auto text = textOf(item.hwndItem);
+    if (const auto glyph = actionIcon(item)) {
+        const auto old = SelectObject(item.hDC, font);
+        SIZE extent{};
+        GetTextExtentPoint32W(item.hDC, text.data(), static_cast<int>(text.size()), &extent);
+        SelectObject(item.hDC, old);
+        const int size = u(16), offset = size + u(6);
+        // Keep native text legible even under enlarged system fonts.
+        if (extent.cx + offset + u(8) <= area.right - area.left) {
+            const LONG x = (area.left + area.right - extent.cx - offset) / 2;
+            ui::drawIcon(item.hDC, *glyph, {x,area.top,x+size,area.bottom}, size,
+                         primary || disabled ? label : brand::iconInk,
+                         primary || disabled ? label : brand::iconDetail);
+            area.left += offset;
+        }
+    }
+    ui::drawText(item.hDC, font, label, text, area, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
     if ((item.itemState & ODS_FOCUS) && !(item.itemState & ODS_NOFOCUSRECT))
-        ui::focusRing(item.hDC, item.rcItem, MulDiv(2, dpi, 96), d, primary ? brand::panel : brand::accent);
+        ui::focusRing(item.hDC, item.rcItem, u(2), d, primary ? brand::onAccent : brand::accent);
+}
+
+// Only paint the face. Selection, the popup, keyboard, focus, accessibility
+// and auto-check state remain with the native ComboBox and Button controls.
+void drawChoice(HWND control, HDC dc, bool combo) {
+    const int dpi = static_cast<int>(GetDpiForWindow(control));
+    const auto u = [dpi](int n) { return MulDiv(n, dpi, 96); };
+    const bool enabled = IsWindowEnabled(control) != FALSE;
+    TRACKMOUSEEVENT mouse{sizeof mouse, TME_QUERY, control};
+    const bool hover = TrackMouseEvent(&mouse) && (mouse.dwFlags & TME_LEAVE);
+    const bool focus = GetFocus() == control;
+    const auto edge = enabled && (focus || hover) ? brand::accent : brand::outline;
+    const auto text = enabled ? brand::ink : brand::muted;
+    const auto font = reinterpret_cast<HFONT>(SendMessageW(control, WM_GETFONT, 0, 0));
+    RECT r{};
+    GetClientRect(control, &r);
+    ui::fill(dc, r, brand::panel);
+    if (combo) {
+        ui::drawFace(dc, r, u(6), brand::fieldSurface, edge);
+        ui::drawIcon(dc, ui::Icon::Chevron, {r.right-u(17),r.top,r.right,r.bottom},
+                     u(13), enabled ? brand::iconInk : brand::muted);
+        r.left += u(5);
+        r.right -= u(20);
+    } else {
+        const bool checked = SendMessageW(control, BM_GETCHECK, 0, 0) == BST_CHECKED;
+        const int side = u(13), y = (r.bottom - side) / 2;
+        const RECT tick{0, y, side, y + side};
+        const auto fill = enabled ? brand::accent : brand::muted;
+        ui::drawFace(dc, tick, u(6), checked ? fill : brand::fieldSurface, checked ? fill : edge);
+        if (checked) ui::drawIcon(dc, ui::Icon::Save, tick, side, brand::onAccent, brand::onAccent);
+        r.left += side + u(4);
+        if (focus && !(SendMessageW(control, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS))
+            ui::focusRing(dc, r, 0, u(4), brand::accent);
+    }
+    ui::drawText(dc, font, text, textOf(control), r);
+}
+
+LRESULT CALLBACK choiceProc(HWND control, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR combo) {
+    if (msg == WM_ERASEBKGND) return 1;
+    if (msg == WM_PAINT || msg == WM_PRINTCLIENT) {
+        PAINTSTRUCT ps{};
+        HDC dc = msg == WM_PAINT ? BeginPaint(control, &ps) : reinterpret_cast<HDC>(wp);
+        if (dc) drawChoice(control, dc, combo != 0);
+        if (msg == WM_PAINT) EndPaint(control, &ps);
+        return 0;
+    }
+    if (msg == WM_CTLCOLORLISTBOX)
+        return reinterpret_cast<LRESULT>(ui::textSurface(reinterpret_cast<HDC>(wp), brand::ink, brand::fieldSurface));
+    if (msg == WM_NCDESTROY) RemoveWindowSubclass(control, choiceProc, id);
+    const auto result = DefSubclassProc(control, msg, wp, lp);
+    switch (msg) {
+    case WM_SETFOCUS: case WM_KILLFOCUS: case WM_ENABLE: case WM_UPDATEUISTATE:
+    case WM_KEYDOWN: case WM_CHAR: case WM_LBUTTONUP: case WM_MOUSEWHEEL:
+    case BM_SETCHECK: case CB_SHOWDROPDOWN: case CB_SETCURSEL:
+        if (IsWindow(control)) InvalidateRect(control, nullptr, FALSE);
+    }
+    return result;
+}
+
+void themeForm(HWND window) {
+    ui::themeCaption(window);
+    for (auto child = GetWindow(window, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
+        wchar_t type[32]{};
+        GetClassNameW(child, type, ARRAYSIZE(type));
+        const auto style = GetWindowLongPtrW(child, GWL_STYLE);
+        const bool combo = !lstrcmpiW(type, L"ComboBox") && (style & CBS_DROPDOWNLIST) == CBS_DROPDOWNLIST;
+        const bool check = !lstrcmpiW(type, L"Button") && (style & BS_TYPEMASK) == BS_AUTOCHECKBOX;
+        if (combo || check) {
+            SetWindowSubclass(child, ui::trackButton, 1, 0);
+            SetWindowSubclass(child, choiceProc, 1, combo);
+            COMBOBOXINFO info{sizeof(info)};
+            if (combo && GetComboBoxInfo(child, &info)) ui::themeScrollbars(info.hwndList);
+        } else if (style & (WS_VSCROLL | WS_HSCROLL)) ui::themeScrollbars(child);
+    }
 }
 
 void hint(Editor& e, const wchar_t* error = nullptr) {
@@ -326,6 +435,7 @@ bool initializeEditor(Editor& e) {
     auto button = control(e, L"BUTTON", L"保存", WS_TABSTOP | BS_OWNERDRAW, saveId);
     if (!button) return false;
     ui::tip(e.tips, button, L"保存 (Ctrl+S)");
+    themeForm(e.window);
     hint(e);
     setFonts(e);
     e.ready = true;
@@ -439,7 +549,7 @@ bool editClip(HWND owner, const Clip& clip, const std::wstring& body, bool edita
     cls.lpszClassName = editorClass;
     cls.lpfnWndProc = editorProc;
     cls.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    cls.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+    cls.hbrBackground = nullptr;
     if (!RegisterClassW(&cls) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return false;
 
     Editor editor{clip, body, editable, create, persist};
@@ -538,6 +648,7 @@ void showKeySettings(HWND window, const OpenHotkeys& keys) {
 
 INT_PTR CALLBACK keySettingsProc(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_INITDIALOG) {
+        themeForm(window);
         SetWindowLongPtrW(window, DWLP_USER, lp);
         auto& form = *reinterpret_cast<KeySettings*>(lp);
         const auto add = [](HWND combo, const std::wstring& label, UINT data) {
@@ -570,9 +681,9 @@ INT_PTR CALLBACK keySettingsProc(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_CTLCOLORDLG || msg == WM_CTLCOLORSTATIC) {
         const auto dc = reinterpret_cast<HDC>(wp);
         const int id = GetDlgCtrlID(reinterpret_cast<HWND>(lp));
-        SetTextColor(dc, id == 311 ? brand::accent : id == 320 ? (state->error ? brand::danger : brand::muted) : brand::ink);
-        SetBkColor(dc, brand::panel);
-        return reinterpret_cast<INT_PTR>(GetStockObject(WHITE_BRUSH));
+        const auto tone = id == 311 ? brand::accent : id == 320 ? (state->error ? brand::danger : brand::muted) :
+            id == 314 || id == 318 ? brand::muted : brand::ink;
+        return reinterpret_cast<INT_PTR>(ui::textSurface(dc, tone, brand::panel));
     }
     if (msg != WM_COMMAND) return FALSE;
     const int id = LOWORD(wp);
@@ -624,6 +735,7 @@ INT_PTR CALLBACK privacyProc(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
         EnableWindow(GetDlgItem(window,359),checked(358));
     };
     if (msg == WM_INITDIALOG) {
+        themeForm(window);
         SetWindowLongPtrW(window,DWLP_USER,lp);
         form = reinterpret_cast<PrivacyForm*>(lp);
         const auto& p = form->policy;
@@ -663,13 +775,12 @@ INT_PTR CALLBACK privacyProc(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
                    static_cast<int>(GetDpiForWindow(window)));
         return TRUE;
     }
-    if (msg == WM_CTLCOLORDLG || msg == WM_CTLCOLORSTATIC) {
+    if (msg == WM_CTLCOLORDLG || msg == WM_CTLCOLORSTATIC || msg == WM_CTLCOLOREDIT || msg == WM_CTLCOLORBTN) {
         const int id = GetDlgCtrlID(reinterpret_cast<HWND>(lp));
         const auto dc = reinterpret_cast<HDC>(wp);
-        SetTextColor(dc,id==351 || id==357 || id==362 ? brand::accent :
-            id==366 && form->error ? brand::danger : id==356 || id==361 || id==366 ? brand::muted : brand::ink);
-        SetBkColor(dc,brand::panel);
-        return reinterpret_cast<INT_PTR>(GetStockObject(WHITE_BRUSH));
+        const auto tone = id==351 || id==357 || id==362 ? brand::accent :
+            id==366 && form->error ? brand::danger : id==356 || id==361 || id==366 ? brand::muted : brand::ink;
+        return reinterpret_cast<INT_PTR>(ui::textSurface(dc, tone, id == 355 ? brand::fieldSurface : brand::panel));
     }
     if (msg != WM_COMMAND) return FALSE;
     const int id = LOWORD(wp);
@@ -737,6 +848,7 @@ static void drawGroup(HWND form, HDC dc) {
 
 static INT_PTR CALLBACK groupProc(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_INITDIALOG) {
+        themeForm(window);
         SetWindowLongPtrW(window, DWLP_USER, lp);
         const auto& form = *reinterpret_cast<GroupEdit*>(lp);
         const auto& name = form.name;
@@ -863,6 +975,7 @@ void showRecoveryPage(HWND window, const RecoveryForm& form) {
 
 INT_PTR CALLBACK recoveryProc(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_INITDIALOG) {
+        themeForm(window);
         SetWindowLongPtrW(window, DWLP_USER, lp);
         auto& form = *reinterpret_cast<RecoveryForm*>(lp);
         for (auto caption : {L"待确认", L"收藏回收站", L"正文历史版本"})
@@ -881,10 +994,10 @@ INT_PTR CALLBACK recoveryProc(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
             reinterpret_cast<HFONT>(SendMessageW(window, WM_GETFONT, 0, 0)), static_cast<int>(GetDpiForWindow(window)));
         return TRUE;
     }
-    if (msg == WM_CTLCOLORDLG || msg == WM_CTLCOLORSTATIC) {
-        SetTextColor(reinterpret_cast<HDC>(wp), brand::muted);
-        SetBkColor(reinterpret_cast<HDC>(wp), brand::panel);
-        return reinterpret_cast<INT_PTR>(GetStockObject(WHITE_BRUSH));
+    if (msg == WM_CTLCOLORDLG || msg == WM_CTLCOLORSTATIC || msg == WM_CTLCOLORLISTBOX) {
+        const bool list = msg == WM_CTLCOLORLISTBOX;
+        return reinterpret_cast<INT_PTR>(ui::textSurface(reinterpret_cast<HDC>(wp),
+            list ? brand::ink : brand::muted, list ? brand::fieldSurface : brand::panel));
     }
     if (msg != WM_COMMAND) return FALSE;
     const auto id = LOWORD(wp);

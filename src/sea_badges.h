@@ -46,12 +46,16 @@ inline void paintBadge(HDC dc, const RECT& bounds, const Badge& badge, bool sele
     const int height = bounds.bottom - bounds.top;
     const int size = width < height ? width : height;
     if (size <= 0) return;
-    const auto surface = selected ? RGB(255,255,255) : badge.background;
+    const auto surface = selected ? brand::panel : badge.background;
     ui::rounded(dc, bounds, MulDiv(size, 20, 35), surface, surface);
     const auto scale = [size](int px) { return MulDiv(size, px, 35); };
     const int side = scale(badge.mark == BadgeMark::CopiPop ? 31 : 21);
     const int x = bounds.left + (width - side) / 2;
     const int y = bounds.top + (height - side) / 2;
+    if (badge.mark == BadgeMark::Vector) {
+        ui::drawIcon(dc, badge.symbol, bounds, side, badge.foreground, brand::iconDetail);
+        return;
+    }
     if (badge.mark == BadgeMark::CopiPop && logo &&
         DrawIconEx(dc, x, y, logo, side, side, 0, nullptr, DI_NORMAL)) return;
     if (badge.mark == BadgeMark::Edge) {

@@ -34,7 +34,7 @@ for %%n in (1 2) do (
     link /nologo /LTCG /GUARD:CF /SUBSYSTEM:WINDOWS /OUT:build\fixture-%%n.exe build\installer_fixture.obj build\fixture-%%n.res build\update_network.obj %LIBS%
     if errorlevel 1 goto failed
 )
-cl %FLAGS% /MP /Fe:build\quality-tests.exe tests\runner.cpp tests\storage_checks.cpp tests\clipboard_checks.cpp tests\update_checks.cpp tests\ui_checks.cpp build\store.obj build\store_preferences.obj build\store_recovery.obj build\favorites.obj build\note_snapshot.obj build\file_journal.obj build\dialog.obj build\thumbnails.obj build\markdown.obj build\md4c.obj build\update_install.obj build\app.res /link /LTCG /GUARD:CF /SUBSYSTEM:CONSOLE /MANIFEST:NO %LIBS%
+cl %FLAGS% /MP /Fe:build\quality-tests.exe tests\runner.cpp tests\storage_checks.cpp tests\clipboard_checks.cpp tests\update_checks.cpp tests\ui_checks.cpp build\store.obj build\store_preferences.obj build\store_recovery.obj build\favorites.obj build\note_snapshot.obj build\file_journal.obj build\dialog.obj build\dusk_icons.obj build\thumbnails.obj build\markdown.obj build\md4c.obj build\update_install.obj build\app.res /link gdiplus.lib dwmapi.lib uxtheme.lib /LTCG /GUARD:CF /SUBSYSTEM:CONSOLE /MANIFEST:NO %LIBS%
 if errorlevel 1 goto failed
 build\quality-tests.exe %*
 if errorlevel 1 goto failed

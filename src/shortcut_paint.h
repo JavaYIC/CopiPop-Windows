@@ -1,5 +1,6 @@
 #pragma once
 
+#include "brand.h"
 #include <windows.h>
 #include <commctrl.h>
 #include <algorithm>
@@ -12,9 +13,14 @@ namespace clipnest::keys {
 // Only round the dedicated RTF highlight on the visible surface. No extra spaces
 // or inline objects are needed in the text the user can select or copy.
 // DIB RGB values for colors 5, 7, 9, 12, and 14 in the RTF palette.
-constexpr DWORD stripe = 0xf9fbfe;
-constexpr DWORD paper = 0xffffff;
-constexpr DWORD mint = 0xe5f4f2, blue = 0xe7f2ff, lavender = 0xe9edff;
+constexpr DWORD dibColor(COLORREF color) {
+    return (GetRValue(color) << 16) | (GetGValue(color) << 8) | GetBValue(color);
+}
+constexpr DWORD stripe = dibColor(brand::stripe);
+constexpr DWORD paper = dibColor(brand::panel);
+constexpr DWORD mint = dibColor(brand::mintKey);
+constexpr DWORD blue = dibColor(brand::blueKey);
+constexpr DWORD lavender = dibColor(brand::violetKey);
 constexpr DWORD rgbMask = 0xffffff;
 
 inline bool isPaper(DWORD pixel) {

@@ -2,12 +2,34 @@
 
 #include "brand.h"
 #include <commctrl.h>
+#include <dwmapi.h>
+#include <uxtheme.h>
 #include <oleacc.h>
 #include <string>
 #include <string_view>
 #include <wrl/client.h>
 
 namespace clipnest::ui {
+
+// Windows owns the caption, sizing and system menu. Older builds ignore
+// unsupported color attributes and keep their native caption.
+inline void themeCaption(HWND window) {
+    const BOOL dark = TRUE;
+    DwmSetWindowAttribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
+    DwmSetWindowAttribute(window, DWMWA_CAPTION_COLOR, &brand::captionBar, sizeof(COLORREF));
+    DwmSetWindowAttribute(window, DWMWA_TEXT_COLOR, &brand::ink, sizeof(COLORREF));
+}
+
+inline void themeScrollbars(HWND control) {
+    if (control) SetWindowTheme(control, L"DarkMode_Explorer", nullptr);
+}
+
+inline HBRUSH textSurface(HDC dc, COLORREF foreground, COLORREF surface) {
+    SetTextColor(dc, foreground);
+    SetBkColor(dc, surface);
+    SetDCBrushColor(dc, surface);
+    return static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
+}
 
 inline void fill(HDC dc, const RECT& area, COLORREF color) {
     const auto brush = GetSysColorBrush(COLOR_WINDOW);

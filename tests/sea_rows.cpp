@@ -12,6 +12,7 @@ int main() {
                 L"| 键位 | 操作 |\r\n| :--- | ---: |\r\n| `Ctrl+F` | **查找** |";
     assert(sea::subtitle(note) == L"Ctrl+F · 查找");
     assert(sea::noteBadge(note).icon);
+    assert(sea::noteBadge(note).symbol == ui::Icon::Keyboard);
     {
         using sea::BadgeMark;
         Clip app;
@@ -20,7 +21,8 @@ int main() {
         assert(sea::noteBadge(app).mark == BadgeMark::Edge);
         app.title = L"Knowledge Base";
         app.text = L"| Edge | CopiPop |";
-        assert(sea::noteBadge(app).mark == BadgeMark::Glyph);
+        assert(sea::noteBadge(app).mark == BadgeMark::Vector);
+        assert(sea::noteBadge(app).symbol == ui::Icon::Markdown);
         app.text = L"# CopiPop 快捷键\n";
         assert(sea::noteBadge(app).mark == BadgeMark::CopiPop);
         app.text.clear();
