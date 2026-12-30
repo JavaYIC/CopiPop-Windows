@@ -393,7 +393,7 @@ private:
     void closeSearch();
     void resetFilters();
     void updateFilters();
-    void selectRow(int index);
+    void selectRow(int index, bool keepMultiple = false);
     int hitRow(POINT pt) const;
     void focusList();
     void preview();
@@ -877,6 +877,12 @@ LRESULT CALLBACK App::railProc(HWND rail, UINT message, WPARAM wParam, LPARAM lP
     return DefWindowProcW(rail, message, wParam, lParam);
 }
 
+// Check the child's own style even when its parent is hidden in the tray.
+void showControl(HWND control, bool visible) {
+    if (visible != ((GetWindowLongW(control, GWL_STYLE) & WS_VISIBLE) != 0))
+        ShowWindow(control, visible ? SW_SHOWNA : SW_HIDE);
+}
+
 void App::layoutRail() {
     const int h = sidebar_.bottom;
     const bool details = railOpen_ || railMotion_.running();
@@ -891,8 +897,7 @@ void App::layoutRail() {
     // Children keep their final widths during the slide, so labels never wrap mid-animation.
     const auto place = [](HWND child, int x, int y, int w, int h, bool visible = true) {
         MoveWindow(child, x, y, w, (std::max)(1, h), FALSE);
-        if (visible != ((GetWindowLongW(child, GWL_STYLE) & WS_VISIBLE) != 0))
-            ShowWindow(child, visible ? SW_SHOWNA : SW_HIDE);
+        showControl(child, visible);
     };
     place(history_, pad, pocket_.navTop, width - 2 * pad, pocket_.navHeight);
     place(favorites_, pad, pocket_.navTop + pocket_.navHeight, width - 2 * pad, pocket_.navHeight);
@@ -980,10 +985,6 @@ void App::layout() {
     const auto place = [&](HWND control, const RECT& r) {
         move(control, r.left, r.top, r.right - r.left, r.bottom - r.top);
     };
-    const auto show = [](HWND control, bool visible) {
-        if (visible != ((GetWindowLongW(control, GWL_STYLE) & WS_VISIBLE) != 0))
-            ShowWindow(control, visible ? SW_SHOWNA : SW_HIDE);
-    };
     sidebar_ = RECT{0, 0, split, h};
     layoutRail();
     const int listPad = u(13);
@@ -996,15 +997,15 @@ void App::layout() {
     const int ctl = u(compact ? 29 : 32), step = ctl + u(compact ? 2 : 4);
     const int buttonX = listBox_.right - ctl - u(3), buttonY = barCenter - u(16);
     move(filters_, buttonX - 2 * step, buttonY, ctl, u(32));
-    show(filters_, showFilters);
+    showControl(filters_, showFilters);
     move(findButton_, buttonX - step, buttonY, ctl, u(32));
     move(addNote_, buttonX, buttonY, ctl, u(32));
     move(search_, searchBox_.left + u(33), barCenter - u(10), searchBox_.right - searchBox_.left - u(69), u(21));
     move(clearSearch_, searchBox_.right - u(32), barCenter - u(14), u(27), u(28));
-    show(findButton_, !expanded_ && !searching_);
-    show(addNote_, !expanded_ && !searching_);
-    show(search_, !expanded_ && searching_);
-    show(clearSearch_, !expanded_ && searching_);
+    showControl(findButton_, !expanded_ && !searching_);
+    showControl(addNote_, !expanded_ && !searching_);
+    showControl(search_, !expanded_ && searching_);
+    showControl(clearSearch_, !expanded_ && searching_);
     const bool summary = !activeFilters_.empty() && !expanded_;
     if (summary) {
         SIZE size{};
@@ -1019,10 +1020,10 @@ void App::layout() {
         move(filterSummary_, start, listBox_.top + u(3), width, u(compact ? 26 : 28));
         listBox_.top += u(compact ? 32 : 34);
     }
-    show(filterSummary_, summary);
+    showControl(filterSummary_, summary);
     if (!searching_) listBox_.top += u(compact ? 38 : 42);
     place(list_, listBox_);
-    show(list_, !expanded_ && !visible_.empty());
+    showControl(list_, !expanded_ && !visible_.empty());
 
     // Leave the reading area uninterrupted. Actions are anchored below the
     // document (including the search navigator), never on top of the text.
@@ -1443,14 +1444,13 @@ bool App::drawItem(const DRAWITEMSTRUCT& item) {
             else ui::drawIcon(dc, icon, r, u(id == pinId ? 19 : caption ? 15 : 17), color, starred ? gold : iconDetail);
         }
     } else if (item.CtlID == listId) {
-        if (historyViewport_.rowOffset) {
-            InvalidateRect(list_, nullptr, FALSE);
-            return true;
-        }
-        drawHistoryRow(dc, r, item.itemID, (item.itemState & ODS_SELECTED) != 0, focused);
-        if (!IsRectEmpty(&scrollThumb_)) InvalidateRect(list_, &scrollThumb_, FALSE);
+        // Native selection and focus messages can arrive several times per
+        // click. Composite the final state once through paintHistory's buffer.
+        OffsetRect(&r, 0, -historyViewport_.rowOffset);
+        InvalidateRect(list_, IsRectEmpty(&r) ? nullptr : &r, FALSE);
+        return true;
     } else return false;
-    if (focused && item.CtlID != listId) {
+    if (focused) {
         const bool primary = item.CtlID == pasteId || item.CtlID == emptyActionId;
         const bool pill = primary || item.CtlID == copyId || item.CtlID == queueId || item.CtlID == optionsId ||
                           item.CtlID == filterSummaryId || item.CtlID == pinId || item.CtlID == newMarkdownId;
@@ -1591,13 +1591,26 @@ int App::hitRow(POINT pt) const {
     return index >= 0 && static_cast<size_t>(index) < visible_.size() ? index : -1;
 }
 
-void App::selectRow(int index) {
+void App::selectRow(int index, bool keepMultiple) {
     if (index < 0 || static_cast<size_t>(index) >= visible_.size()) return;
-    SendMessageW(list_, LB_SETSEL, FALSE, -1);
-    SendMessageW(list_, LB_SETCARETINDEX, index, FALSE);
-    SendMessageW(list_, LB_SETANCHORINDEX, index, 0);
-    SendMessageW(list_, LB_SETSEL, TRUE, index);
-    preview();
+    const auto caret = SendMessageW(list_, LB_GETCARETINDEX, 0, 0);
+    const auto count = SendMessageW(list_, LB_GETSELCOUNT, 0, 0);
+    const bool isSelected = SendMessageW(list_, LB_GETSEL, index, 0) > 0;
+    // Keep a multiple selection alive until the pointer distinguishes a click
+    // from a drag. A simple click on the current row must not reload its note.
+    const bool change = !isSelected || (count > 1 && !keepMultiple);
+    if (change && count > 0) {
+        const auto previous = count == 1 && caret >= 0 && SendMessageW(list_, LB_GETSEL, caret, 0) > 0
+            ? caret : -1;
+        SendMessageW(list_, LB_SETSEL, FALSE, previous);
+    }
+    if (caret != index) SendMessageW(list_, LB_SETCARETINDEX, index, keepMultiple ? TRUE : FALSE);
+    if (SendMessageW(list_, LB_GETANCHORINDEX, 0, 0) != index)
+        SendMessageW(list_, LB_SETANCHORINDEX, index, 0);
+    if (change) {
+        SendMessageW(list_, LB_SETSEL, TRUE, index);
+        preview();
+    }
 }
 
 LRESULT CALLBACK App::historyProc(HWND list, UINT message, WPARAM wParam, LPARAM lParam,
@@ -1666,27 +1679,16 @@ LRESULT CALLBACK App::historyProc(HWND list, UINT message, WPARAM wParam, LPARAM
             }
             return 0;
         }
-        if (app.hitRow({GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)}) < 0) return 0;
-        if (message == WM_LBUTTONDOWN && app.favoritesOnly_ && !app.busy_ &&
-            !(wParam & (MK_CONTROL | MK_SHIFT))) {
-            POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-            app.alignHistory(pt.y);
-            const auto hit = SendMessageW(list, LB_ITEMFROMPOINT, 0, lParam);
-            const int index = LOWORD(hit);
-            RECT row{};
-            if (!HIWORD(hit) && static_cast<size_t>(index) < app.visible_.size() &&
-                SendMessageW(list, LB_GETITEMRECT, index, reinterpret_cast<LPARAM>(&row)) != LB_ERR && PtInRect(&row, pt)) {
+        if (message == WM_LBUTTONDOWN) {
+            POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            const auto index = app.hitRow(point);
+            if (index < 0) return 0;
+            if (app.favoritesOnly_ && !app.busy_ && !(wParam & (MK_CONTROL | MK_SHIFT))) {
                 SetFocus(list);
-                if (SendMessageW(list, LB_GETSEL, index, 0) <= 0) {
-                    SendMessageW(list, LB_SETSEL, FALSE, -1);
-                    SendMessageW(list, LB_SETSEL, TRUE, index);
-                }
-                SendMessageW(list, LB_SETCARETINDEX, index, FALSE);
-                SendMessageW(list, LB_SETANCHORINDEX, index, 0);
-                app.preview();
-                MapWindowPoints(list, app.window_, &pt, 1);
+                app.selectRow(index, true);
+                MapWindowPoints(list, app.window_, &point, 1);
                 auto& drag = app.groupDrag_.emplace();
-                drag.start = pt;
+                drag.start = point;
                 drag.row = index;
                 drag.clips = app.selectedIds();
                 SetCapture(app.window_);
@@ -1750,6 +1752,10 @@ void App::paintHistory(HDC print) {
     RECT bounds{};
     GetClientRect(list_, &bounds);
     auto& viewport = historyViewport_;
+    if (!print && IsRectEmpty(&paint.rcPaint)) {
+        EndPaint(list_, &paint);
+        return;
+    }
     if (!viewport.buffer && bounds.right > 0 && bounds.bottom > 0) {
         HDC buffer = CreateCompatibleDC(target);
         HBITMAP bitmap = buffer ? CreateCompatibleBitmap(target, bounds.right, bounds.bottom) : nullptr;
@@ -1770,9 +1776,11 @@ void App::paintHistory(HDC print) {
     for (int index = top, y = -viewport.rowOffset;
          index < static_cast<int>(visible_.size()) && y < bounds.bottom; ++index, y += rowHeight) {
         RECT area{0, y, bounds.right, y + rowHeight};
-        const bool highlighted = SendMessageW(list_, LB_GETSEL, index, 0) > 0;
-        const bool focused = index == caret && !(SendMessageW(list_, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS);
-        drawHistoryRow(dc, area, static_cast<size_t>(index), highlighted, focused);
+        if (print || RectVisible(target, &area)) {
+            const bool highlighted = SendMessageW(list_, LB_GETSEL, index, 0) > 0;
+            const bool focused = index == caret && !(SendMessageW(list_, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS);
+            drawHistoryRow(dc, area, static_cast<size_t>(index), highlighted, focused);
+        }
         if (visible_[index].kind == Kind::Image) visibleImages.push_back(visible_[index].id);
     }
     paintScrollThumb(dc, bounds);
@@ -2053,10 +2061,9 @@ void App::trackGroupDrag(POINT point, bool release) {
     if (!drag.active) {
         if (release) {
             const int row = drag.row;
+            const bool collapse = drag.clips.size() > 1;
             endGroupDrag();
-            SendMessageW(list_, LB_SETSEL, FALSE, -1);
-            SendMessageW(list_, LB_SETSEL, TRUE, row);
-            preview();
+            if (collapse) selectRow(row);
         }
         return;
     }
@@ -2333,7 +2340,7 @@ void App::layoutText() {
         MoveWindow(textPrevious_, imageBox_.right - u(57), imageBox_.top, u(27), u(27), TRUE);
         MoveWindow(textNext_, imageBox_.right - u(28), imageBox_.top, u(27), u(27), TRUE);
     }
-    for (auto button : {textPrevious_, textNext_}) ShowWindow(button, navigationButtons_ ? SW_SHOWNA : SW_HIDE);
+    for (auto button : {textPrevious_, textNext_}) showControl(button, navigationButtons_);
 }
 
 void App::updateTextNavigation() {
@@ -2410,23 +2417,23 @@ void App::preview() {
     const bool have = clip != nullptr;
     multiple_ = ids.size() > 1;
     EnableWindow(paste_, have);
-    ShowWindow(paste_, have ? SW_SHOWNA : SW_HIDE);
-    ShowWindow(copy_, have && !multiple_ ? SW_SHOWNA : SW_HIDE);
-    ShowWindow(queueButton_, multiple_ ? SW_SHOWNA : SW_HIDE);
-    ShowWindow(emptyAction_, have ? SW_HIDE : SW_SHOWNA);
+    showControl(paste_, have);
+    showControl(copy_, have && !multiple_);
+    showControl(queueButton_, multiple_);
+    showControl(emptyAction_, !have);
     if (lastMultiMode_ != multiple_) {
         lastMultiMode_ = multiple_;
         SetWindowTextW(paste_, multiple_ ? L"合并粘贴" : L"粘贴");
         ui::tip(tips_, paste_, multiple_ ? L"合并文字后粘贴" : L"粘贴 (Enter) · 纯文本 (Ctrl+Enter)", true);
     }
     EnableWindow(copy_, have && !multiple_);
-    ShowWindow(expand_, have ? SW_SHOWNA : SW_HIDE);
+    showControl(expand_, have);
     EnableWindow(pin_, have && !temporary && ids.size() == 1);
     EnableWindow(edit_, !temporary);
-    ShowWindow(pin_, have && ids.size() == 1 ? SW_SHOWNA : SW_HIDE);
-    ShowWindow(edit_, have && ids.size() == 1 ? SW_SHOWNA : SW_HIDE);
+    showControl(pin_, have && ids.size() == 1);
+    showControl(edit_, have && ids.size() == 1);
     const bool canFeature = favoritesOnly_ && have && ids.size() == 1;
-    ShowWindow(feature_, canFeature ? SW_SHOWNA : SW_HIDE);
+    showControl(feature_, canFeature);
     if (canFeature) {
         const auto action = featured_.count(clip->id) ? L"取消置顶" : L"置顶";
         if (controlText(feature_) != action) {
@@ -2571,7 +2578,11 @@ void App::preview() {
             RECT r{};
             GetWindowRect(body_, &r);
             MapWindowPoints(nullptr, window_, reinterpret_cast<POINT*>(&r), 2);
-            MoveWindow(markdown_, r.left, r.top, r.right - r.left, r.bottom - r.top, FALSE);
+            RECT currentBox{};
+            GetWindowRect(markdown_, &currentBox);
+            MapWindowPoints(nullptr, window_, reinterpret_cast<POINT*>(&currentBox), 2);
+            if (!EqualRect(&currentBox, &r))
+                MoveWindow(markdown_, r.left, r.top, r.right - r.left, r.bottom - r.top, FALSE);
             const bool reflow = !sourceMode && markdownWidth_ != r.right - r.left && page.find(L'|') != page.npos;
             markdownWidth_ = r.right - r.left;
             rendered = sameContent && rendered_ && !reflow;
@@ -2582,7 +2593,7 @@ void App::preview() {
             }
         }
     }
-    if (markdown_) ShowWindow(markdown_, rendered ? SW_SHOWNA : SW_HIDE);
+    if (markdown_) showControl(markdown_, rendered);
     if (!rendered && (!sameContent || rendered_)) setMultilineText(body_, text);
     lastPreviewId_ = nextId;
     lastPreview_ = std::move(text);
@@ -2613,7 +2624,7 @@ void App::preview() {
         if (lines * metric.tmHeight > textArea.bottom - textArea.top)
             ShowScrollBar(body_, SB_VERT, TRUE);
     }
-    ShowWindow(body_, rendered || image_ || !have ? SW_HIDE : SW_SHOWNA);
+    showControl(body_, !rendered && !image_ && have);
     if (moved || (highlight && (!sameContent || changedText))) revealMatch();
     InvalidateRect(window_, &previewBox_, FALSE);
 }

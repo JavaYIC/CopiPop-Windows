@@ -331,7 +331,9 @@ bool streamPreview(HWND preview, const Renderer& out) {
     SendMessageW(preview, EM_SETSEL, 0, 0);
     SendMessageW(preview, WM_VSCROLL, SB_TOP, 0);
     if (visible) SendMessageW(preview, WM_SETREDRAW, TRUE, 0);
-    InvalidateRect(preview, nullptr, TRUE);
+    // RichEdit paints the whole document. Do not erase the visible text
+    // between the two layout passes that may be needed by a table.
+    RedrawWindow(preview, nullptr, nullptr, RDW_INVALIDATE | RDW_NOERASE | RDW_FRAME);
     return stream.dwError == 0;
 }
 

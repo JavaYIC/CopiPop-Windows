@@ -644,6 +644,100 @@ struct AppTests {
         CHECK(app.current() == 4 && !app.image_ && !app.imageId_);
     }
 
+    void selectionPaintChecks() {
+        ShowWindow(window, SW_SHOWNORMAL);
+        const auto now = std::time(nullptr);
+        for (int i = 0; i < 20; ++i) {
+            Clip item;
+            item.title = L"测试笔记 " + std::to_wstring(i);
+            item.text = L"# " + item.title + L"\n\n| 操作 | 快捷键 |\n| --- | --- |\n";
+            for (int n = 0; n < (i % 2 ? 26 : 1); ++n)
+                item.text += L"| 操作 " + std::to_wstring(n) + L" | Ctrl + F |\n";
+            item.kind = Kind::Markdown;
+            item.copied = now - i * 60;
+            item.pinned = true;
+            item.group = L"测试\\快捷键";
+            CHECK(app.store_.add(item, makeTextPayload(item.text)));
+        }
+        CHECK(app.syncNotes(true));
+        app.rebuildCollections();
+        command(favoritesId);
+        app.folder_ = L"测试\\快捷键";
+        app.rebuildList(1);
+        app.focusList();
+        view(nullptr, 1140, 696);
+        waitForContent();
+        CHECK(app.visible_.size() == 20 && app.rendered_);
+
+        // A direct owner draw would expose temporary deselection and erased
+        // rows. The parent should only queue the affected area for WM_PAINT.
+        const int height = app.u(app.pocket_.rowDip());
+        const int width = app.listBox_.right - app.listBox_.left;
+        qa::TestSurface sample(width, height);
+        DRAWITEMSTRUCT draw{};
+        draw.hwndItem = app.list_;
+        draw.hDC = sample.dc;
+        draw.CtlType = ODT_LISTBOX;
+        draw.CtlID = listId;
+        draw.itemAction = ODA_SELECT;
+        draw.itemState = ODS_SELECTED;
+        draw.rcItem = {0, 0, width, height};
+        CHECK(app.drawItem(draw));
+        CHECK(GetPixel(sample.dc, width / 2, 9) == brand::panel);
+        CHECK(GetUpdateRect(app.list_, nullptr, FALSE));
+        UpdateWindow(app.list_);
+        SendMessageW(app.list_, WM_PRINTCLIENT, reinterpret_cast<WPARAM>(sample.dc), PRF_CLIENT);
+        CHECK(GetPixel(sample.dc, width / 2, 9) == brand::selected);
+
+        struct Events { int selection = 0, show = 0, stream = 0, erase = 0; } events;
+        const SUBCLASSPROC count = [](HWND h, UINT m, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR ref) -> LRESULT {
+            auto& e = *reinterpret_cast<Events*>(ref);
+            if (m == LB_SETSEL) ++e.selection;
+            if (m == WM_SHOWWINDOW) ++e.show;
+            if (m == EM_STREAMIN) ++e.stream;
+            if (m == WM_ERASEBKGND) ++e.erase;
+            return DefSubclassProc(h, m, wp, lp);
+        };
+        for (auto child : {app.list_, app.markdown_})
+            CHECK(SetWindowSubclass(child, count, 17, reinterpret_cast<DWORD_PTR>(&events)));
+        const auto down = [&](int row) {
+            POINT p{app.u(48), height * row + height / 2};
+            SendMessageW(app.list_, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(p.x, p.y));
+            CHECK(app.groupDrag_ && GetCapture() == window);
+            MapWindowPoints(app.list_, window, &p, 1);
+            return MAKELPARAM(p.x, p.y);
+        };
+        const auto click = [&](int row) {
+            const auto p = down(row);
+            const int changed = events.selection;
+            SendMessageW(window, WM_LBUTTONUP, 0, p);
+            qa::pump();
+            CHECK(!app.groupDrag_ && app.current() == app.visible_[row].id);
+            CHECK(events.selection == changed);
+            CHECK(IsWindowVisible(app.markdown_) && app.rendered_);
+        };
+        app.historyViewport_.rowOffset = app.u(11);
+        for (int i = 0; i < 6; ++i) click(i % 2 ? 0 : 1);
+        CHECK(app.historyViewport_.rowOffset == app.u(11));
+        CHECK(!events.show && !events.erase && events.stream >= 6);
+        CHECK(controlText(app.markdown_).find(L"操作 25") == std::wstring::npos);
+        CHECK(controlText(app.markdown_).find(L"操作 0") != std::wstring::npos);
+        events = {};
+        click(0);
+        CHECK(!events.selection && !events.stream && !events.show && !events.erase);
+        for (auto child : {app.list_, app.markdown_}) CHECK(RemoveWindowSubclass(child, count, 17));
+
+        // Pressing on a multi-selection must still permit a drag of all items.
+        SendMessageW(app.list_, LB_SETSEL, TRUE, 1);
+        app.preview();
+        const auto p = down(1);
+        CHECK(app.groupDrag_->clips.size() == 2 && app.multiple_);
+        SendMessageW(window, WM_LBUTTONUP, 0, p);
+        CHECK(!app.multiple_ && app.current() == app.visible_[1].id);
+        app.navigate(1);
+        CHECK(app.current() == app.visible_[2].id);
+    }
+
     void seed() {
         const auto now = std::time(nullptr);
         auto add = [&](int index, Kind kind, const wchar_t* title, const wchar_t* source,
@@ -2001,6 +2095,16 @@ void uiTests(const fs::path& root, const fs::path& snapshots) {
         CHECK(window != nullptr);
         clipnest::AppTests{app, snapshots, window}.liveFolderChecks();
         clipnest::AppTests{app, snapshots, window}.pagedNoteChecks();
+        DestroyWindow(window);
+        CHECK(UnregisterClassW(clipnest::windowClass, instance));
+        pump();
+    }
+    {
+        clipnest::App app(root / L"selection");
+        CHECK(app.open());
+        const auto window = app.create(instance);
+        CHECK(window);
+        clipnest::AppTests{app, snapshots, window}.selectionPaintChecks();
         DestroyWindow(window);
         CHECK(UnregisterClassW(clipnest::windowClass, instance));
         pump();
