@@ -977,10 +977,54 @@ struct AppTests {
         app.previous_ = {};
     }
 
+    // Exercise the real owner-draw path without sampling the desktop.
+    void checkNavigationCorners(HWND button, UINT state, COLORREF face) {
+        DRAWITEMSTRUCT item{};
+        item.CtlType = ODT_BUTTON;
+        item.CtlID = GetDlgCtrlID(button);
+        item.hwndItem = button;
+        item.itemAction = ODA_DRAWENTIRE;
+        item.itemState = state;
+        CHECK(GetClientRect(button, &item.rcItem));
+        const int w = item.rcItem.right, h = item.rcItem.bottom;
+        item.hDC = CreateCompatibleDC(nullptr);
+        const auto bitmap = CreateBitmap(w, h, 1, 32, nullptr);
+        CHECK(item.hDC && bitmap);
+        const auto old = SelectObject(item.hDC, bitmap);
+        CHECK(SendMessageW(window, WM_DRAWITEM, item.CtlID, reinterpret_cast<LPARAM>(&item)));
+        const auto pixel = [&](int x, int y) { return GetPixel(item.hDC, x, y); };
+        const bool focus = (state & ODS_FOCUS) && !(state & ODS_NOFOCUSRECT);
+        CHECK(pixel(0, 0) == brand::bayRail && pixel(w/2, 0) == face);
+        CHECK(pixel(w/2, app.u(2)) == (focus ? brand::panel : face));
+        CHECK(pixel(w/2, app.u(2)+1) == face);
+        const int radius = (app.u(18) + 1) / 2;
+        std::set<COLORREF> shades;
+        bool mirrored = true, monotone = true;
+        for (int y = 0; y < radius; ++y) {
+            COLORREF last = brand::bayRail;
+            for (int x = 0; x < radius; ++x) {
+                const auto p = pixel(x, y);
+                mirrored &= p == pixel(y, x) && p == pixel(w-1-x, y) &&
+                            p == pixel(x, h-1-y) && p == pixel(w-1-x, h-1-y);
+                monotone &= GetRValue(p) <= GetRValue(last) && GetRValue(p) >= GetRValue(face);
+                if (p != face && p != brand::bayRail && p != brand::panel) shades.insert(p);
+                last = p;
+            }
+        }
+        CHECK(mirrored);
+        CHECK(focus || monotone);
+        CHECK(shades.size() >= 6);
+        SelectObject(item.hDC, old);
+        DeleteObject(bitmap);
+        DeleteDC(item.hDC);
+    }
+
     void sunnyBayChecks() {
         // Measure the native client, not the Windows resize border around it.
         view(nullptr, 1142, 697);
         CHECK(app.rail_.right == 205 && app.sidebar_.right == 523);
+        checkNavigationCorners(app.history_, 0, brand::bayNavigation);
+        checkNavigationCorners(app.history_, ODS_SELECTED, brand::selectedInk);
         CHECK(app.imageBox_.right - app.imageBox_.left == 547);
         CHECK(app.imageBox_.bottom - app.imageBox_.top >= 487);
         // Paint only the sampled pixel into a private DC, independent of screen visibility.
@@ -1062,7 +1106,10 @@ struct AppTests {
         for (const int dpi : {96, 120, 144, 192}) {
             view(nullptr, 884, 505, dpi);
             const int wide = paneWidth(false);
+            checkNavigationCorners(app.favorites_, 0, brand::bayNavigation);
+            checkNavigationCorners(app.favorites_, ODS_FOCUS, brand::bayNavigation);
             SendMessageW(app.toggleGroups_, BM_CLICK, 0, 0);
+            checkNavigationCorners(app.favorites_, ODS_FOCUS | ODS_NOFOCUSRECT, brand::bayNavigation);
             CHECK(paneWidth(true) < wide);
             SendMessageW(app.toggleGroups_, BM_CLICK, 0, 0);
             CHECK(paneWidth(false) == wide);

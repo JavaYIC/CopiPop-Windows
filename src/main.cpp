@@ -189,6 +189,71 @@ void clipRounded(HDC dc, int x, int y, int width, int height, int diameter) {
     }
 }
 
+void blitPixels(HDC dc, int x, int y, int width, int height, const RGBQUAD* pixels) {
+    BITMAPINFO info{};
+    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth = width;
+    info.bmiHeader.biHeight = -height;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    SetDIBitsToDevice(dc, x, y, width, height, 0, 0, 0, height, pixels, &info, DIB_RGB_COLORS);
+}
+
+// The navigation buttons sit on a known, opaque rail. Composite just their
+// backgrounds here; text and icons are still drawn at native resolution.
+void drawNavigationSurface(HDC dc, const RECT& bounds, int dpi, COLORREF face, COLORREF focus) {
+    const int width = bounds.right - bounds.left, height = bounds.bottom - bounds.top;
+    if (width <= 0 || height <= 0) return;
+    const auto rgb = [](COLORREF c) -> RGBQUAD { return {GetBValue(c), GetGValue(c), GetRValue(c), 0}; };
+    std::vector<RGBQUAD> pixels(static_cast<size_t>(width) * height, rgb(bayRail));
+    const auto layer = [&](int inset, int diameter, COLORREF color) {
+        const int span = width - 2 * inset, rows = height - 2 * inset;
+        if (span <= 0 || rows <= 0) return;
+        const int d = std::clamp(diameter, 0, std::min(span, rows));
+        const auto solid = rgb(color);
+        // Sample only the arc. Half-pixel radii at fractional scales are
+        // retained by measuring distances in half-subpixel units.
+        constexpr int samples = 32, total = samples * samples;
+        const int radius = d * samples;
+        for (int y = 0; y < (rows + 1) / 2; ++y) {
+            auto* row = pixels.data() + (inset + y) * width + inset;
+            // An odd diameter places the tangent inside the last corner
+            // pixel on both axes, including the inner edge of the focus ring.
+            const int corner = 2 * y < d ? (d + 1) / 2 : 0;
+            int x = 0;
+            for (; x < corner; ++x) {
+                const int dx = radius - 2 * x * samples, dy = radius - 2 * y * samples;
+                if (dx * dx + dy * dy <= radius * radius) break;
+                const int nearX = std::max(0, dx - 2 * samples);
+                const int nearY = std::max(0, dy - 2 * samples);
+                if (nearX * nearX + nearY * nearY >= radius * radius) continue;
+                int covered = 0;
+                for (int j = 1; j < 2 * samples; j += 2) {
+                    const int limit = radius * radius - (dy - j) * (dy - j);
+                    for (int i = 1; i < 2 * samples; i += 2)
+                        covered += (dx - i) * (dx - i) <= limit;
+                }
+                const auto blend = [covered](int bg, int fg) {
+                    return static_cast<BYTE>((bg * (total - covered) + fg * covered + total / 2) / total);
+                };
+                const auto bg = row[x];
+                row[x] = row[span - 1 - x] = {blend(bg.rgbBlue, solid.rgbBlue), blend(bg.rgbGreen, solid.rgbGreen),
+                                              blend(bg.rgbRed, solid.rgbRed), 0};
+            }
+            if (x < span - x) std::fill(row + x, row + span - x, solid);
+        }
+    };
+    if (face != bayRail) layer(0, MulDiv(18, dpi, 96), face);
+    if (focus != CLR_INVALID) {
+        const int inset = MulDiv(2, dpi, 96), diameter = MulDiv(12, dpi, 96);
+        layer(inset, diameter, focus);
+        layer(inset + 1, diameter - 2, face);
+    }
+    for (int y = 0; y < height / 2; ++y)
+        std::copy_n(pixels.data() + y * width, width, pixels.data() + (height - 1 - y) * width);
+    blitPixels(dc, bounds.left, bounds.top, width, height, pixels.data());
+}
+
 // The two-tone sidebar mark uses a 24-unit canvas. Sample the fractional
 // corners before blitting so the narrow, collapsed pane stays crisp at 125%.
 void drawSidebarMark(HDC dc, int cx, int cy, int size, bool folded, COLORREF surface) {
@@ -224,14 +289,7 @@ void drawSidebarMark(HDC dc, int cx, int cy, int size, bool folded, COLORREF sur
             pixels[y * size + x] = {mean(blue), mean(green), mean(red), 0};
         }
     }
-    BITMAPINFO info{};
-    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    info.bmiHeader.biWidth = size;
-    info.bmiHeader.biHeight = -size;
-    info.bmiHeader.biPlanes = 1;
-    info.bmiHeader.biBitCount = 32;
-    SetDIBitsToDevice(dc, cx-size/2, cy-size/2, size, size, 0, 0, 0, size,
-                      pixels.data(), &info, DIB_RGB_COLORS);
+    blitPixels(dc, cx - size / 2, cy - size / 2, size, size, pixels.data());
 }
 
 constexpr UINT centered = DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX;
@@ -1075,6 +1133,7 @@ void App::drawFolder(HDC dc, int x, int y, COLORREF color, bool add) const {
 bool App::drawItem(const DRAWITEMSTRUCT& item) {
     HDC dc = item.hDC;
     RECT r = item.rcItem;
+    const bool focused = (item.itemState & ODS_FOCUS) && !(item.itemState & ODS_NOFOCUSRECT);
     if (item.CtlType == ODT_BUTTON) {
         const auto id = item.CtlID;
         const bool active = favoritesOnly_ == (id == favoritesId);
@@ -1086,11 +1145,10 @@ bool App::drawItem(const DRAWITEMSTRUCT& item) {
         const bool hover = !disabled && PtInRect(&r, pointer);
         const int mid = (r.left + r.right) / 2;
         if (id == historyId || id == favoritesId) {
-            fill(dc, r, bayRail);
-            if (active || pressed || hover) {
-                const auto color = pressed ? selectedInk : active ? bayNavigation : tabTrack;
-                rounded(dc, r, u(18), color, color);
-            }
+            const auto color = pressed ? selectedInk : active ? bayNavigation : hover ? tabTrack : bayRail;
+            if (focused || color != bayRail)
+                drawNavigationSurface(dc, r, dpi_, color, focused ? (active ? panel : accent) : CLR_INVALID);
+            else fill(dc, r, bayRail);
             const COLORREF tone = active || pressed ? panel : ink;
             const auto text = id == historyId ? L"历史" : L"收藏";
             const auto icon = id == historyId ? L"\uE81C" : active ? L"\uE735" : L"\uE734";
@@ -1103,6 +1161,7 @@ bool App::drawItem(const DRAWITEMSTRUCT& item) {
                 drawText(dc, small_, active || pressed ? panel : muted, std::to_wstring(count),
                     RECT{r.right-u(50),0,r.right-u(13),r.bottom}, DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
             }
+            return true; // The focus ring is composited with the navigation surface.
         } else if (id >= typeFilterId && id < typeFilterId + typeButtons_.size()) {
             const auto index = id - typeFilterId;
             const bool chosen = typeFilter_ == index;
@@ -1201,10 +1260,8 @@ bool App::drawItem(const DRAWITEMSTRUCT& item) {
         drawHistoryRow(dc, r, item.itemID, (item.itemState & ODS_SELECTED) != 0);
         if (!IsRectEmpty(&scrollThumb_)) InvalidateRect(list_, &scrollThumb_, FALSE);
     } else return false;
-    if ((item.itemState & ODS_FOCUS) && !(item.itemState & ODS_NOFOCUSRECT) &&
-        (item.CtlID != listId || !(item.itemState & ODS_SELECTED))) {
-        const bool primary = item.CtlID == pasteId || item.CtlID == emptyActionId ||
-            item.CtlID == static_cast<UINT>(favoritesOnly_ ? favoritesId : historyId);
+    if (focused && (item.CtlID != listId || !(item.itemState & ODS_SELECTED))) {
+        const bool primary = item.CtlID == pasteId || item.CtlID == emptyActionId;
         ui::focusRing(dc, r, u(2), u(12), primary ? panel : accent);
     }
     return true;
