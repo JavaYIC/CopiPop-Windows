@@ -55,7 +55,7 @@ inline void checkDuskIcons() {
     }
 }
 
-inline void checkDuskSettings(HWND form) {
+inline void checkSettingsColors(HWND form) {
     using namespace clipnest;
     const auto u = [dpi = GetDpiForWindow(form)](int n) { return MulDiv(n, dpi, 96); };
     for (int id : {313,315,317,319,321,322,IDCANCEL,IDOK}) {
@@ -66,16 +66,17 @@ inline void checkDuskSettings(HWND form) {
         TestSurface s(w,h);
         if (id >= 313 && id <= 319) {
             SendMessageW(control, WM_PRINTCLIENT, reinterpret_cast<WPARAM>(s.dc), PRF_CLIENT);
-            CHECK(s.matching(bounds, RGB(44,45,64)) > w*h/2);
+            CHECK(s.matching(bounds, RGB(255,249,231)) > w*h/2);
             // The chevron and the selected shortcut must both be visible.
             const RECT arrow{w-u(15),h/2-u(4),w-u(2),h/2+u(4)};
             CHECK(s.matching(arrow, brand::fieldSurface) < (arrow.right-arrow.left)*(arrow.bottom-arrow.top)-4);
             // At 96 DPI the slanted strokes in V can be entirely antialiased.
-            int bright = 0;
+            constexpr int fieldGreen = (brand::fieldSurface >> 8) & 0xff;
+            int strokes = 0;
             for (int y = u(3); y < h-u(3); ++y)
                 for (int x = u(5); x < w-u(19); ++x)
-                    bright += GetGValue(GetPixel(s.dc,x,y)) > 145;
-            CHECK(bright >= 5);
+                    strokes += std::abs(GetGValue(GetPixel(s.dc,x,y)) - fieldGreen) > 64;
+            CHECK(strokes >= 5);
             continue;
         }
         DRAWITEMSTRUCT item{};
@@ -86,7 +87,7 @@ inline void checkDuskSettings(HWND form) {
         item.rcItem = bounds;
         item.itemAction = ODA_DRAWENTIRE;
         SendMessageW(form, WM_DRAWITEM, id, reinterpret_cast<LPARAM>(&item));
-        const auto surface = id == IDOK ? RGB(193,172,255) : RGB(52,52,71);
+        const auto surface = id == IDOK ? RGB(255,183,92) : RGB(255,240,208);
         CHECK(s.matching(bounds, surface) > w*h/2);
         CHECK(GetPixel(s.dc,0,0) == brand::panel);
         const auto font = reinterpret_cast<HFONT>(SendMessageW(form, WM_GETFONT, 0, 0));

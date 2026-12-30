@@ -20,7 +20,7 @@ namespace {
 const std::string& previewHeader() {
     static const auto header = [] {
         constexpr COLORREF colors[] = {
-            brand::ink, brand::accent, brand::muted, brand::fieldSurface,
+            brand::ink, brand::accentInk, brand::muted, brand::fieldSurface,
             brand::stripe, brand::background, brand::panel, brand::bayGroup,
             brand::mintKey, brand::mintKeyInk, brand::muted,
             brand::blueKey, brand::blueKeyInk, brand::violetKey, brand::violetKeyInk, brand::searchHit

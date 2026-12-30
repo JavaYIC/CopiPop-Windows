@@ -1049,9 +1049,12 @@ struct AppTests {
                 mirrored &= p == pixel(y, x) && p == pixel(w-1-x, y) &&
                             p == pixel(x, h-1-y) && p == pixel(w-1-x, h-1-y);
                 // Coverage must approach the face monotonically on either a light or dark rail.
-                const int before = GetRValue(last) - GetRValue(face);
-                const int after = GetRValue(p) - GetRValue(face);
-                monotone &= std::abs(after) <= std::abs(before) && before * after >= 0;
+                const auto approaches = [](int start, int next, int end) {
+                    return start <= end ? start <= next && next <= end : start >= next && next >= end;
+                };
+                monotone &= approaches(GetRValue(last), GetRValue(p), GetRValue(face)) &&
+                            approaches(GetGValue(last), GetGValue(p), GetGValue(face)) &&
+                            approaches(GetBValue(last), GetBValue(p), GetBValue(face));
                 if (p != face && p != brand::bayRail && p != brand::selectedInk) shades.insert(p);
                 last = p;
             }
@@ -1203,10 +1206,10 @@ struct AppTests {
                 SendMessageW(app.railHost_, WM_PRINTCLIENT, reinterpret_cast<WPARAM>(dc), PRF_CLIENT);
             return GetPixel(dc, x, y);
         };
-        CHECK(pixel(4, 70) == RGB(28,29,43));
-        CHECK(pixel(210, 70) == RGB(34,35,49));
-        CHECK(pixel(528, 70) == RGB(25,26,38));
-        CHECK(pixel(545, 70) == RGB(34,35,49));
+        CHECK(pixel(4, 70) == RGB(255,241,198));
+        CHECK(pixel(210, 70) == RGB(255,253,245));
+        CHECK(pixel(528, 70) == RGB(255,248,228));
+        CHECK(pixel(545, 70) == RGB(255,253,245));
         SelectObject(dc, original);
         DeleteObject(sample);
         DeleteDC(dc);
@@ -1420,7 +1423,7 @@ struct AppTests {
         qa::choice = settingsId;
         qa::exerciseDialog(window, [&] { command(moreId); }, [&](HWND form) {
             qa::checkBounds(form);
-            qa::checkDuskSettings(form);
+            qa::checkSettingsColors(form);
             qa::exerciseDialog(form, [&]{ click(form,322); }, [&](HWND privacy) {
                 CHECK(IsDlgButtonChecked(privacy,352));
                 click(privacy,352);

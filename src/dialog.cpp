@@ -135,7 +135,7 @@ void drawFields(const Editor& e, HDC dc) {
     ui::fill(dc, area, brand::panel);
     for (size_t i = 0; i < e.fields.size(); ++i) {
         const bool focused = e.fields[i] == GetFocus() || (i == 4 && e.previewing && e.preview == GetFocus());
-        ui::rounded(dc, e.boxes[i], unit(e, brand::fieldDiameter), brand::panel, focused ? brand::accent : brand::line);
+        ui::rounded(dc, e.boxes[i], unit(e, brand::fieldDiameter), brand::panel, focused ? brand::accentInk : brand::line);
     }
 }
 
@@ -185,7 +185,7 @@ void drawButton(const DRAWITEMSTRUCT& item, HFONT font, int dpi) {
     }
     ui::drawText(item.hDC, font, label, text, area, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
     if ((item.itemState & ODS_FOCUS) && !(item.itemState & ODS_NOFOCUSRECT))
-        ui::focusRing(item.hDC, item.rcItem, u(2), d, primary ? brand::onAccent : brand::accent);
+        ui::focusRing(item.hDC, item.rcItem, u(2), d, primary ? brand::onAccent : brand::accentInk);
 }
 
 // Only paint the face. Selection, the popup, keyboard, focus, accessibility
@@ -197,7 +197,7 @@ void drawChoice(HWND control, HDC dc, bool combo) {
     TRACKMOUSEEVENT mouse{sizeof mouse, TME_QUERY, control};
     const bool hover = TrackMouseEvent(&mouse) && (mouse.dwFlags & TME_LEAVE);
     const bool focus = GetFocus() == control;
-    const auto edge = enabled && (focus || hover) ? brand::accent : brand::outline;
+    const auto edge = enabled && (focus || hover) ? brand::accentInk : brand::outline;
     const auto text = enabled ? brand::ink : brand::muted;
     const auto font = reinterpret_cast<HFONT>(SendMessageW(control, WM_GETFONT, 0, 0));
     RECT r{};
@@ -213,12 +213,12 @@ void drawChoice(HWND control, HDC dc, bool combo) {
         const bool checked = SendMessageW(control, BM_GETCHECK, 0, 0) == BST_CHECKED;
         const int side = u(13), y = (r.bottom - side) / 2;
         const RECT tick{0, y, side, y + side};
-        const auto fill = enabled ? brand::accent : brand::muted;
+        const auto fill = enabled ? brand::accent : brand::tabTrack;
         ui::drawFace(dc, tick, u(6), checked ? fill : brand::fieldSurface, checked ? fill : edge);
         if (checked) ui::drawIcon(dc, ui::Icon::Save, tick, side, brand::onAccent, brand::onAccent);
         r.left += side + u(4);
         if (focus && !(SendMessageW(control, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS))
-            ui::focusRing(dc, r, 0, u(4), brand::accent);
+            ui::focusRing(dc, r, 0, u(4), brand::accentInk);
     }
     ui::drawText(dc, font, text, textOf(control), r);
 }
@@ -681,7 +681,7 @@ INT_PTR CALLBACK keySettingsProc(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_CTLCOLORDLG || msg == WM_CTLCOLORSTATIC) {
         const auto dc = reinterpret_cast<HDC>(wp);
         const int id = GetDlgCtrlID(reinterpret_cast<HWND>(lp));
-        const auto tone = id == 311 ? brand::accent : id == 320 ? (state->error ? brand::danger : brand::muted) :
+        const auto tone = id == 311 ? brand::accentInk : id == 320 ? (state->error ? brand::danger : brand::muted) :
             id == 314 || id == 318 ? brand::muted : brand::ink;
         return reinterpret_cast<INT_PTR>(ui::textSurface(dc, tone, brand::panel));
     }
@@ -778,7 +778,7 @@ INT_PTR CALLBACK privacyProc(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_CTLCOLORDLG || msg == WM_CTLCOLORSTATIC || msg == WM_CTLCOLOREDIT || msg == WM_CTLCOLORBTN) {
         const int id = GetDlgCtrlID(reinterpret_cast<HWND>(lp));
         const auto dc = reinterpret_cast<HDC>(wp);
-        const auto tone = id==351 || id==357 || id==362 ? brand::accent :
+        const auto tone = id==351 || id==357 || id==362 ? brand::accentInk :
             id==366 && form->error ? brand::danger : id==356 || id==361 || id==366 ? brand::muted : brand::ink;
         return reinterpret_cast<INT_PTR>(ui::textSurface(dc, tone, id == 355 ? brand::fieldSurface : brand::panel));
     }
@@ -842,7 +842,7 @@ static void drawGroup(HWND form, HDC dc) {
     const auto u = [dpi = GetDpiForWindow(form)](int value) { return MulDiv(value, static_cast<int>(dpi), 96); };
     InflateRect(&area, u(10), u(8));
     const auto border = GetWindowTextLengthW(GetDlgItem(form, 304)) ? brand::danger :
-                        field == GetFocus() ? brand::accent : brand::line;
+                        field == GetFocus() ? brand::accentInk : brand::line;
     ui::rounded(dc, area, u(brand::fieldDiameter), brand::panel, border);
 }
 

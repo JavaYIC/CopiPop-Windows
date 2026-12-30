@@ -14,14 +14,14 @@ namespace clipnest::ui {
 // Windows owns the caption, sizing and system menu. Older builds ignore
 // unsupported color attributes and keep their native caption.
 inline void themeCaption(HWND window) {
-    const BOOL dark = TRUE;
+    const BOOL dark = FALSE;
     DwmSetWindowAttribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
     DwmSetWindowAttribute(window, DWMWA_CAPTION_COLOR, &brand::captionBar, sizeof(COLORREF));
     DwmSetWindowAttribute(window, DWMWA_TEXT_COLOR, &brand::ink, sizeof(COLORREF));
 }
 
 inline void themeScrollbars(HWND control) {
-    if (control) SetWindowTheme(control, L"DarkMode_Explorer", nullptr);
+    if (control) SetWindowTheme(control, L"Explorer", nullptr);
 }
 
 inline HBRUSH textSurface(HDC dc, COLORREF foreground, COLORREF surface) {

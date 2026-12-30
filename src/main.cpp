@@ -283,7 +283,7 @@ sea::Badge badgeFor(Kind kind) {
     switch (kind) {
     case Kind::Image: case Kind::Text: return badge(mintKey, mintKeyInk);
     case Kind::Link: case Kind::Email: return badge(blueKey, blueKeyInk);
-    case Kind::Files: case Kind::Color: return badge(hex(0x493841), gold);
+    case Kind::Files: case Kind::Color: return badge(bayGroup, gold);
     default: return badge(bayGroup, iconInk);
     }
 }
@@ -1158,7 +1158,7 @@ void App::draw(HDC dc) {
         fill(dc, RECT{sidebar_.right-stroke,0,sidebar_.right,h}, bayEdge);
         const int cy = (searchBox_.top + searchBox_.bottom) / 2;
         if (searching_) {
-            rounded(dc, searchBox_, u(16), panel, GetFocus() == search_ ? accent : line);
+            rounded(dc, searchBox_, u(16), panel, GetFocus() == search_ ? accentInk : line);
             drawText(dc, glyph_, muted, L"\uE721", RECT{searchBox_.left,searchBox_.top,
                 searchBox_.left+u(34),searchBox_.bottom}, centered);
         } else {
@@ -1269,7 +1269,7 @@ void App::draw(HDC dc) {
     } else if (GetFocus() == body_ || (markdown_ && GetFocus() == markdown_)) {
         RECT frame = imageBox_;
         InflateRect(&frame, u(6), u(5));
-        rounded(dc, frame, u(fieldDiameter), panel, accent);
+        rounded(dc, frame, u(fieldDiameter), panel, accentInk);
     }
 }
 
@@ -1295,7 +1295,7 @@ bool App::drawItem(const DRAWITEMSTRUCT& item) {
                 surface.right = rail_.right - 2 * u(8);
             }
             if (focused || color != bayRail)
-                drawNavigationSurface(dc, surface, dpi_, color, focused ? (active ? selectedInk : accent) : CLR_INVALID);
+                drawNavigationSurface(dc, surface, dpi_, color, focused ? (active ? selectedInk : accentInk) : CLR_INVALID);
             else fill(dc, surface, bayRail);
             const auto tone = active || pressed ? selectedInk : ink;
             ui::drawIcon(dc, id == historyId ? ui::Icon::History : ui::Icon::Favorite,
@@ -1320,10 +1320,10 @@ bool App::drawItem(const DRAWITEMSTRUCT& item) {
                 const auto tint = railTint(chosen ? bayGroup : hoverSurface);
                 rounded(dc, r, u(16), tint, tint);
             }
-            const auto tone = railTint(chosen ? accent : muted);
+            const auto tone = railTint(chosen ? accentInk : muted);
             ui::drawIcon(dc, index ? kindIcon(kinds[index-1].kind) : ui::Icon::All,
-                         {u(12),0,u(33),r.bottom}, u(17), railTint(chosen ? accent : iconInk), railTint(iconDetail));
-            drawText(dc, chosen ? strong_ : font_, railTint(chosen ? accent : ink),
+                         {u(12),0,u(33),r.bottom}, u(17), railTint(chosen ? accentInk : iconInk), railTint(iconDetail));
+            drawText(dc, chosen ? strong_ : font_, railTint(chosen ? accentInk : ink),
                 index ? kinds[index-1].name : L"全部类型", RECT{u(40),0,r.right-u(36),r.bottom});
             drawText(dc, small_, tone, std::to_wstring(typeCounts_[index]),
                 RECT{r.right-u(40),0,r.right-u(11),r.bottom}, DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
@@ -1331,7 +1331,7 @@ bool App::drawItem(const DRAWITEMSTRUCT& item) {
             fill(dc, r, bayRail);
             if (id == optionsId && railMotion_.running()) r.right = rail_.right - 2 * u(8);
             if (hover || pressed) rounded(dc, r, u(14), hoverSurface, hoverSurface);
-            const auto tone = hover || pressed ? accent : iconInk;
+            const auto tone = hover || pressed ? accentInk : iconInk;
             if (id == addGroupId) {
                 ui::drawIcon(dc, ui::Icon::FolderAdd, r, u(18), railTint(tone), railTint(iconDetail));
             } else {
@@ -1366,17 +1366,17 @@ bool App::drawItem(const DRAWITEMSTRUCT& item) {
             const bool caption = id == minimizeId || id == maximizeId || id == closeId;
             fill(dc, r, caption ? bayWorkspace : panel);
             if (pressed || hover) {
-                const auto color = id == closeId ? RGB(206,50,58) : pressed ? tabTrack : background;
+                const auto color = id == closeId ? danger : pressed ? tabTrack : background;
                 rounded(dc, r, u(12), color, color);
             }
-            auto color = id == closeId && (hover || pressed) ? ink : hover ? accent : iconInk;
+            auto color = id == closeId && (hover || pressed) ? panel : hover ? accentInk : iconInk;
             const wchar_t* symbol = L"\uE712";
             switch (id) {
             case textPreviousId: symbol = L"\uE70E"; break;
             case textNextId: symbol = L"\uE70D"; break;
             case filtersId:
                 symbol = L"\uE71C";
-                if (!activeFilters_.empty()) color = accent;
+                if (!activeFilters_.empty()) color = accentInk;
                 break;
             case searchMenuId: symbol = L"\uE721"; break;
             case newMarkdownId: symbol = L"\uE710"; break;
@@ -1384,7 +1384,7 @@ bool App::drawItem(const DRAWITEMSTRUCT& item) {
             case featureId:
                 symbol = L"\uE718";
                 if (featured_.count(current())) {
-                    color = accent;
+                    color = accentInk;
                     rounded(dc, r, u(15), selected, selected);
                 }
                 break;
@@ -1410,7 +1410,7 @@ bool App::drawItem(const DRAWITEMSTRUCT& item) {
     } else return false;
     if (focused && (item.CtlID != listId || !(item.itemState & ODS_SELECTED))) {
         const bool primary = item.CtlID == pasteId || item.CtlID == emptyActionId;
-        ui::focusRing(dc, r, u(2), u(12), primary ? onAccent : accent);
+        ui::focusRing(dc, r, u(2), u(12), primary ? onAccent : accentInk);
     }
     return true;
 }
@@ -1476,7 +1476,7 @@ void App::drawHistoryRow(HDC dc, const RECT& area, size_t index, bool highlighte
         ui::drawIcon(dc, ui::Icon::Favorite, {right-u(19),area.top,right,area.bottom}, u(15), gold, gold);
         right -= u(22);
     } else if (index < featuredCount_) {
-        drawText(dc, glyphSmall_, accent, L"\uE718", RECT{right-u(17),area.top,right,area.bottom}, centered);
+        drawText(dc, glyphSmall_, accentInk, L"\uE718", RECT{right-u(17),area.top,right,area.bottom}, centered);
         right -= u(19);
         if (index + 1 == featuredCount_ && index + 1 < visible_.size())
             fill(dc, RECT{card.left+u(9),area.bottom-u(1),card.right-u(9),area.bottom}, bayEdge);
@@ -1697,7 +1697,7 @@ void App::paintHistory(HDC print) {
         if (visible_[index].kind == Kind::Image) visibleImages.push_back(visible_[index].id);
         if (index == caret && !(SendMessageW(list_, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS)) {
             if (static_cast<int>(visible_.size()) * rowHeight > bounds.bottom) area.right -= u(7);
-            ui::focusRing(dc, area, u(1), u(18), accent);
+            ui::focusRing(dc, area, u(1), u(18), accentInk);
         }
     }
     paintScrollThumb(dc, bounds);
@@ -1877,14 +1877,14 @@ LRESULT App::treeNotify(const NMHDR& header) {
         HDC dc = paint.hdc;
         const bool active = TreeView_GetSelection(tree_.window) == node;
         const bool drop = TreeView_GetDropHilight(tree_.window) == node;
-        const auto tone = railTint(drop ? onAccent : active ? accent : ink);
+        const auto tone = railTint(drop ? onAccent : active ? accentInk : ink);
         fill(dc, area, bayRail);
         if (active || drop) {
             const auto tint = railTint(drop ? accent : bayGroup);
             rounded(dc, area, u(17), tint, tint);
         }
         if (active && !drop && GetFocus() == tree_.window)
-            ui::focusRing(dc, area, u(1), u(12), accent);
+            ui::focusRing(dc, area, u(1), u(12), accentInk);
         const int indent = TreeView_GetIndent(tree_.window);
         const int x = (std::min)(static_cast<int>(label.left), static_cast<int>(area.right)-u(72));
         if (TreeView_GetChild(tree_.window, node)) {
@@ -1902,12 +1902,12 @@ LRESULT App::treeNotify(const NMHDR& header) {
                 row->key == GroupTree::rootOnly ? ui::Icon::Unfiled :
                 row->label.find(L"快捷键") != std::wstring::npos ? ui::Icon::Keyboard : ui::Icon::Folder;
             ui::drawIcon(dc, symbol, {x,area.top,x+u(19),area.bottom}, u(17),
-                         railTint(drop ? onAccent : active ? accent : iconInk), railTint(drop ? onAccent : iconDetail));
+                         railTint(drop ? onAccent : active ? accentInk : iconInk), railTint(drop ? onAccent : iconDetail));
         }
         const int countWidth = u(row->count >= 1000 ? 42 : row->count >= 100 ? 34 : 26);
         drawText(dc, active ? strong_ : font_, tone, row->label,
                  RECT{x+u(compact ? 2 : 23), area.top, area.right-countWidth-u(3), area.bottom});
-        drawText(dc, small_, railTint(drop ? onAccent : active ? accent : muted), std::to_wstring(row->count),
+        drawText(dc, small_, railTint(drop ? onAccent : active ? accentInk : muted), std::to_wstring(row->count),
                  RECT{area.right-countWidth, area.top, area.right-u(5), area.bottom},
                  DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
         return CDRF_SKIPDEFAULT;

@@ -38,17 +38,16 @@ inline Badge noteBadge(const Clip& clip) {
         }
         return false;
     };
-    using brand::hex;
     constexpr auto blue = brand::blueKey, mint = brand::mintKey, lilac = brand::violetKey;
     if (app(L"copipop")) return {brand::fieldSurface, brand::iconInk, L"P", false, BadgeMark::CopiPop};
-    if (app(L"edge")) return {blue, hex(0x6EBFFF), L"\uE774", true, BadgeMark::Edge};
-    if (has(L"轨迹球") || has(L"鼠标")) return {hex(0x493841), brand::gold, L"\uE962", true};
+    if (app(L"edge")) return {blue, brand::blueKeyInk, L"\uE774", true, BadgeMark::Edge};
+    if (has(L"轨迹球") || has(L"鼠标")) return {brand::bayGroup, brand::gold, L"\uE962", true};
     if (has(L"墨奇码") || has(L"输入法") || has(L"字根") || has(L"翻译"))
         return {lilac, brand::violetKeyInk, L"\uE8C1", true};
-    if (app(L"windows")) return {blue, hex(0x8AC9FF), L"\uE737", true, BadgeMark::Windows};
+    if (app(L"windows")) return {blue, brand::blueKeyInk, L"\uE737", true, BadgeMark::Windows};
     if (has(L"tourbox") || has(L"手柄")) return {lilac, brand::iconDetail, L"\uE7FC", true};
     if (has(L"premiere")) return {lilac, brand::violetKeyInk, L"Pr", false};
-    if (has(L"after effects")) return {brand::bayGroup, brand::iconDetail, L"Ae", false};
+    if (has(L"after effects")) return {brand::bayGroup, brand::blueKeyInk, L"Ae", false};
     if (has(L"photoshop")) return {blue, brand::blueKeyInk, L"Ps", false};
     if (app(L"vscode") || app(L"vs code")) return {blue, brand::blueKeyInk, L"<>", false};
     if (app(L"vial") || has(L"切层")) return {mint, brand::mintKeyInk, L"\uE8CB", true};
